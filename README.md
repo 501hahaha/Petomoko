@@ -20,7 +20,34 @@ The project is still an active preview. Some channels and Agent integrations req
 
 This repository contains the Electron client. It does not bundle a prelaunch catalog, commercial pet packs, the store backend, or the WeChat Mini Program. Without a configured store origin, the online store stays unavailable. Local pet styles and the bundled penguin work independently of the online store.
 
+## 在 Windows 上从源码启动
+
+请使用 Node.js 22.12 或更高的 22.x 版本和 Git。旧版 v1.0.9 安装包和便携包已撤下。已有旧克隆的用户请先在别处备份未提交的工作，再克隆到新目录。请勿将旧历史合并回公开分支。
+
+在 PowerShell 中执行以下命令。
+
+~~~powershell
+git clone https://github.com/501hahaha/PenguinDesktopPet.git
+cd PenguinDesktopPet
+npm ci
+npm run dev
+~~~
+
+首次启动后，右键单击桌宠或托盘图标即可打开设置。默认企鹅包含 7 个基础动作。个人账号、聊天记录、项目清单、额外风格和付费素材不会随代码分发。
+
+| 功能 | 首次使用时需要做什么 |
+| --- | --- |
+| 本地桌宠、主题和桌宠感知 | 可直接使用。导入 MOV 时需安装 FFmpeg 和 FFprobe，并加入 PATH。其他风格请自行提供有使用权的素材。 |
+| Project Hub | 从设置添加自己的工程。项目列表初始为空，AI 分析需要单独配置 Agent。 |
+| AI Agent 和 Bot | 按所选方式安装 CLI 或配置 Provider。在机器人中心分别登录或配置各渠道。旧版 Claude 兼容 HTTP 代理使用主进程环境变量 PENGUIN_WECHAT_CLAUDE_AUTH_TOKEN，请自行配置新的凭据。 |
+| B 站查询 | 需要 DeepSeek Harness 的 desktop 配置、dsh-bili-scroll 2.5.3 及其 Python 运行环境。部分内容还需要登录。 |
+| 在线商店 | 需要可用的兼容服务和自己的账号。开发时用 PENGUIN_PET_STORE_API_BASE_URL 指定服务地址，打包时使用 PENGUIN_PET_STORE_PUBLIC_ORIGIN 指定 HTTPS 地址。商店服务端和微信小程序保留在私有仓库。 |
+
+环境变量请在启动或构建前设置。请勿把真实凭据写进源码、示例文件或提交记录。
+
 ## Development
+
+For a clean checkout, use Git and Node.js 22.12 or later in the 22.x line. The old v1.0.9 Windows binaries were withdrawn. Back up local work and clone into a new directory after the history cleanup. Avoid merging older branches into the current public history.
 
 ```powershell
 npm ci
@@ -64,7 +91,7 @@ Artifacts are written to `release/`, which is intentionally ignored by Git. The 
 
 ## Open-source status
 
-The [MIT License](LICENSE) covers the source code. See [Releases](https://github.com/501hahaha/PenguinDesktopPet/releases) for published downloads. The source version can be ahead of the latest installer.
+The [MIT License](LICENSE) covers the source code. Use the source checkout until a new installer is published.
 
 ## Artwork and media
 
