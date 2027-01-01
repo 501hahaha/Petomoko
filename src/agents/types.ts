@@ -1,13 +1,24 @@
 import type { AgentProvider } from "../settings/types";
+import { managedCliAdapter } from "./cliIdentity";
 
 export type AgentDiscoveryStatus = "available" | "not-installed" | "error" | "desktop-only";
 
 export type AgentProtocol = "claude-cli" | "codex-cli" | "hermes-cli" | "custom";
 export type AgentConfigSource = "builtin" | "manual" | "discovered" | "cc-switch";
-export type AgentSourceApp = "claude-code" | "claude-desktop" | "codex" | "gemini" | "opencode" | "openclaw" | "hermes" | "unknown";
+export type AgentSourceApp =
+  | "claude-code"
+  | "claude-desktop"
+  | "codex"
+  | "dsh"
+  | "gemini"
+  | "opencode"
+  | "openclaw"
+  | "hermes"
+  | "workbuddy"
+  | "unknown";
 export type AgentSyncState = "synced" | "stale" | "conflict" | "unavailable";
 export type AgentExecutionSupport = "supported" | "metadata-only" | "needs-login";
-export type AgentModelOptionSource = "cc-switch-current" | "cc-switch-catalog" | "local-config" | "manual";
+export type AgentModelOptionSource = "cc-switch-current" | "cc-switch-catalog" | "local-config" | "manual" | "cli-help" | "dsh-default";
 /** Model transport selected for an Agent; this is independent from Agent identity/provider. */
 export type AgentModelProvider = "api" | "ccs" | "deepseek" | "zerotoken";
 
@@ -114,6 +125,10 @@ export interface AgentConfig {
   ccSwitchCurrentConfig?: CcSwitchCurrentConfig;
   ccSwitchApiProfiles?: CcSwitchApiProfile[];
   selectedCcSwitchApiProfileId?: string | null;
+  /** Codex-only: watch the 5-hour usage window and notify at reset. Default off. */
+  codexFiveHourMonitorEnabled?: boolean;
+  /** Codex-only: send "继续" to the recorded workspace at reset without waiting for a Bot reply. */
+  codexFiveHourAutoContinue?: boolean;
 }
 
 export function normalizeAgentModelProvider(value: unknown): AgentModelProvider | undefined {
@@ -524,7 +539,7 @@ function normalizeCcSwitchCurrentConfig(value: unknown): CcSwitchCurrentConfig |
 }
 
 function normalizeAgentModelOptionSource(value: unknown): AgentModelOptionSource {
-  if (value === "cc-switch-current" || value === "cc-switch-catalog" || value === "local-config" || value === "manual") return value;
+  if (value === "cc-switch-current" || value === "cc-switch-catalog" || value === "local-config" || value === "manual" || value === "cli-help" || value === "dsh-default") return value;
   return "local-config";
 }
 
@@ -634,6 +649,10 @@ export function normalizeAgentConfigs(value: unknown): AgentConfig[] {
       ccSwitchCurrentConfig: normalizeCcSwitchCurrentConfig(raw.ccSwitchCurrentConfig),
       ...(source === "cc-switch" && raw.ccSwitchApiProfiles !== undefined ? { ccSwitchApiProfiles: normalizedApiProfiles } : {}),
       ...(source === "cc-switch" && raw.selectedCcSwitchApiProfileId !== undefined ? { selectedCcSwitchApiProfileId: normalizedSelectedApiProfileId } : {}),
+      ...(provider === "codex" && raw.codexFiveHourMonitorEnabled === true ? { codexFiveHourMonitorEnabled: true } : {}),
+      ...(provider === "codex" && raw.codexFiveHourMonitorEnabled === true && raw.codexFiveHourAutoContinue === true
+        ? { codexFiveHourAutoContinue: true }
+        : {}),
     });
   }
 
@@ -644,10 +663,12 @@ function ccSwitchAppLabel(app: AgentSourceApp | undefined): string {
   if (app === "claude-code") return "Claude Code";
   if (app === "claude-desktop") return "Claude Desktop";
   if (app === "codex") return "Codex";
+  if (app === "dsh") return "DeepSeek Harness";
   if (app === "gemini") return "Gemini";
   if (app === "opencode") return "OpenCode";
   if (app === "openclaw") return "OpenClaw";
   if (app === "hermes") return "Hermes";
+  if (app === "workbuddy") return "CodeBuddy CLI";
   return "未知 Agent";
 }
 
@@ -808,6 +829,10 @@ function agentConfigPriority(config: AgentConfig): number {
   return 10;
 }
 
+function managedCliModelAdapter(config: AgentConfig): "dsh" | "codebuddy" | null {
+  return managedCliAdapter(config);
+}
+
 function mergeAgentModelOptions(configId: string, configs: AgentConfig[], winner: AgentConfig): {
   modelOptions: AgentModelOption[];
   selectedModelId: string | null;
@@ -846,14 +871,25 @@ function mergeAgentModelOptions(configId: string, configs: AgentConfig[], winner
     }
   }
 
-  const selectedCandidate = configs.map((config) => config.selectedModelId).find((value) => {
-    const modelId = value?.trim().toLowerCase();
-    return Boolean(modelId && merged.has(modelId));
-  })?.trim()
-    ?? winner.ccSwitchCurrentConfig?.model?.trim()
-    ?? winner.model?.trim()
-    ?? merged.values().next().value?.modelId
-    ?? null;
+  const preserveExplicitSelection = configs.some((config) => managedCliModelAdapter(config) !== null);
+  const selectionConfigs = preserveExplicitSelection ? configs.filter((config) => config.source !== "cc-switch") : configs;
+  const explicitCandidate = selectionConfigs.map((config) => config.selectedModelId).find((value) => Boolean(value?.trim()))?.trim() ?? null;
+  if (preserveExplicitSelection && explicitCandidate && !merged.has(explicitCandidate.toLowerCase())) {
+    add(explicitCandidate, explicitCandidate, "manual", false, 0);
+  }
+  let selectedCandidate: string | null;
+  if (preserveExplicitSelection) {
+    selectedCandidate = explicitCandidate;
+  } else {
+    selectedCandidate = configs.map((config) => config.selectedModelId).find((value) => {
+      const modelId = value?.trim().toLowerCase();
+      return Boolean(modelId && merged.has(modelId));
+    })?.trim()
+      ?? winner.ccSwitchCurrentConfig?.model?.trim()
+      ?? winner.model?.trim()
+      ?? merged.values().next().value?.modelId
+      ?? null;
+  }
   const modelOptions = Array.from(merged.values()).map((option) => ({
     ...option,
     selected: Boolean(selectedCandidate && option.modelId.toLowerCase() === selectedCandidate.toLowerCase()),
@@ -912,7 +948,20 @@ export function canonicalizeAgentConfigs(configs: AgentConfig[]): { configs: Age
 }
 
 function normalizeSourceApp(value: unknown): AgentSourceApp | undefined {
-  if (value === "claude-code" || value === "claude-desktop" || value === "codex" || value === "gemini" || value === "opencode" || value === "openclaw" || value === "hermes" || value === "unknown") return value;
+  if (
+    value === "claude-code"
+    || value === "claude-desktop"
+    || value === "codex"
+    || value === "dsh"
+    || value === "gemini"
+    || value === "opencode"
+    || value === "openclaw"
+    || value === "hermes"
+    || value === "workbuddy"
+    || value === "unknown"
+  ) {
+    return value;
+  }
   return undefined;
 }
 
@@ -966,4 +1015,9 @@ export interface LocalAgentInfo {
   provider: AgentProvider | null;
   supported: boolean;
   installSupport?: "official-guide" | "package-manager" | "unsupported";
+  /**
+   * Arguments a newly added Agent starts with, before the prompt. They only
+   * prefill the discovered configuration; the user can edit them afterwards.
+   */
+  defaultArgs?: string;
 }

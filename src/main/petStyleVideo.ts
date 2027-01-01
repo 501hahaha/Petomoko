@@ -33,7 +33,7 @@ export type PreparedPetStyleVideo =
   | { ok: true; kind: "converted"; webmPath: string; totalBytes: number }
   | { ok: false; detail: string };
 
-type VideoErrorKind = "no-ffmpeg" | "probe" | "no-alpha" | "opaque" | "decode" | "convert";
+type VideoErrorKind = "no-ffmpeg" | "probe" | "no-alpha" | "opaque" | "decode" | "convert" | "size-limit";
 
 class PetStyleVideoError extends Error {
   constructor(readonly kind: VideoErrorKind, message: string) {
@@ -139,7 +139,7 @@ async function verifyTransparency(sourcePath: string): Promise<void> {
   }
 }
 
-async function convertToAlphaWebm(sourcePath: string): Promise<string> {
+async function convertToAlphaWebm(sourcePath: string, maxOutputBytes: number): Promise<string> {
   const ffmpeg = await resolveTool("ffmpeg");
   if (!ffmpeg) throw new PetStyleVideoError("no-ffmpeg", missingFfmpegMessage());
   const outPath = join(tmpdir(), `pet-style-alpha-${randomUUID()}.webm`);
@@ -150,12 +150,16 @@ async function convertToAlphaWebm(sourcePath: string): Promise<string> {
         "-hide_banner", "-y", "-i", sourcePath,
         "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
         "-row-mt", "1", "-an", "-sn", "-dn",
+        "-fs", String(maxOutputBytes),
         outPath,
       ],
       { timeout: CONVERT_TIMEOUT_MS, windowsHide: true },
     );
     if (!existsSync(outPath) || statSync(outPath).size <= 0) {
       throw new Error("converted file is empty");
+    }
+    if (statSync(outPath).size >= maxOutputBytes) {
+      throw new PetStyleVideoError("size-limit", "转换后的宠物视频达到 250 MiB 单项上限，请压缩源文件后再导入。");
     }
     return outPath;
   } catch (error) {
@@ -172,7 +176,7 @@ async function convertToAlphaWebm(sourcePath: string): Promise<string> {
  *   再转换为 Alpha WebM 并返回临时文件路径，失败时自行清理临时文件；
  * - 其它扩展名直接拒绝。
  */
-export async function preparePetStyleVideo(sourcePath: string): Promise<PreparedPetStyleVideo> {
+export async function preparePetStyleVideo(sourcePath: string, maxOutputBytes: number): Promise<PreparedPetStyleVideo> {
   const extension = sourcePath.toLowerCase().slice(sourcePath.lastIndexOf("."));
   if (extension === ".webm") {
     return { ok: true, kind: "webm", totalBytes: statSync(sourcePath).size };
@@ -190,7 +194,7 @@ export async function preparePetStyleVideo(sourcePath: string): Promise<Prepared
       );
     }
     await verifyTransparency(sourcePath);
-    const webmPath = await convertToAlphaWebm(sourcePath);
+    const webmPath = await convertToAlphaWebm(sourcePath, maxOutputBytes);
     return { ok: true, kind: "converted", webmPath, totalBytes: statSync(sourcePath).size };
   } catch (error) {
     if (error instanceof PetStyleVideoError) return { ok: false, detail: error.message };

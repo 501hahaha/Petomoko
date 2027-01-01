@@ -1,7 +1,7 @@
 import type { PetSettings, TaskNotificationMode } from "../../settings/types";
 import type { WeChatEvent } from "../wechat/events";
 import type { BotChannelEvent, BotPlatform, ChannelAgentStatus, OutboundMessage } from "../channels/types";
-import type { AgentTaskObservation, AgentTaskSnapshot } from "./perceptionTypes";
+import { shouldSuperviseBotAgent, type AgentTaskObservation, type AgentTaskSnapshot } from "./perceptionTypes";
 import { isCodexDesktopTask, isCodexDesktopTaskActive } from "./codexDesktopTaskStatus";
 import {
   formatAgentEventNotification,
@@ -62,6 +62,7 @@ interface ActiveLongTask {
   surface?: AgentTaskObservation["surface"];
   uiStatus: TaskNotificationUiStatus;
   taskTitle?: string | null;
+  botOrigin?: AgentTaskObservation["botOrigin"];
   target: LongTaskReplyTarget;
   notificationMode?: TaskNotificationMode;
   startedAt: number;
@@ -109,6 +110,14 @@ function sanitizeProgressDetail(detail: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, MAX_PROGRESS_DETAIL_LENGTH);
+}
+
+function progressDetailForObservation(observation: AgentTaskObservation): string {
+  const progress = observation.childTaskProgress;
+  if (!progress || progress.observed === 0) return observation.detail;
+  const summary = `已观测子任务：${progress.active} 个进行中、${progress.completed} 个完成、${progress.failed} 个失败、${progress.interrupted} 个中断`;
+  const detail = sanitizeProgressDetail(observation.detail);
+  return `${detail.slice(0, Math.max(0, MAX_PROGRESS_DETAIL_LENGTH - summary.length - 3))} · ${summary}`.slice(0, MAX_PROGRESS_DETAIL_LENGTH);
 }
 
 function externalTaskStatus(observation: AgentTaskObservation): ChannelAgentStatus {
@@ -188,6 +197,10 @@ export class LongTaskReplyScheduler {
       return;
     }
     for (const task of this.active.values()) {
+      if (!settings.petPerception.superviseBotAgents && task.kind === "channel" && task.botOrigin) {
+        this.stop(task.key);
+        continue;
+      }
       const mode = task.notificationMode ?? settings.taskNotificationMode;
       if (supportsProgressReports(settings, mode)) this.schedule(task, 0);
       else if (task.timer) {
@@ -216,6 +229,7 @@ export class LongTaskReplyScheduler {
       return;
     }
     if (event.type !== "agent-status") return;
+    if (!shouldSuperviseBotAgent(this.options.getSettings(), event.botOrigin)) return;
 
     const botAccountId = botAccountIdForInbound(this.options.getSettings(), event.platform, "", event.channelId);
     const remembered = this.latestTargets.get(`${event.channelId}:${botAccountId}:${event.conversationId}`)
@@ -235,7 +249,7 @@ export class LongTaskReplyScheduler {
       : remembered ?? null;
     if (!target) return;
 
-    this.updateStatus(target, event.status, event.detail);
+    this.updateStatus(target, event.status, event.detail, event.botOrigin);
   }
 
   handleWeChatEvent(event: WeChatEvent): void {
@@ -257,12 +271,13 @@ export class LongTaskReplyScheduler {
       return;
     }
     if (event.type !== "agent-status") return;
+    if (!shouldSuperviseBotAgent(this.options.getSettings(), event.botOrigin)) return;
     const target = event.messageId
       ? this.targetsByMessageId.get(event.messageId)
       : event.from
         ? [...this.latestTargets.values()].find((candidate) => candidate.platform === "wechat" && candidate.channelId === "wechat:active" && candidate.conversationId === event.from)
         : this.latestWeChatTarget;
-    if (target) this.updateStatus(target, event.status, event.detail);
+    if (target) this.updateStatus(target, event.status, event.detail, event.botOrigin);
   }
 
   handleAgentTaskSnapshot(snapshot: AgentTaskSnapshot): void {
@@ -330,7 +345,7 @@ export class LongTaskReplyScheduler {
     }
 
     const activeKeys = new Set<string>();
-    for (const route of routes) for (const observation of snapshot.tasks.filter(isCodexDesktopTask)) {
+    for (const route of routes) for (const observation of snapshot.tasks.filter((task) => !task.botOrigin && isCodexDesktopTask(task) && task.taskScope === "root")) {
       if (!isCodexDesktopTaskActive(observation)) continue;
       const key = `codex-desktop:${route.routeId}:${observation.id}`;
       activeKeys.add(key);
@@ -357,7 +372,7 @@ export class LongTaskReplyScheduler {
         unchangedBackoffLevel: 0,
         status,
         phase: 1,
-        detail: observation.detail,
+        detail: progressDetailForObservation(observation),
         startNotified: false,
         startNoticePending: false,
         startNoticeRetryAt: 0,
@@ -381,13 +396,14 @@ export class LongTaskReplyScheduler {
         task.startNoticeRetryAt = 0;
         if (!task.sending) this.schedule(task, 0);
       }
-      const observationChanged = existing && (task.status !== status || task.detail !== observation.detail);
+      const detail = progressDetailForObservation(observation);
+      const observationChanged = existing && (task.status !== status || task.detail !== detail);
       if (observationChanged) {
         task.phase = Math.min(99, task.phase + 1);
         task.unchangedBackoffLevel = 0;
       }
       task.status = status;
-      task.detail = observation.detail;
+      task.detail = detail;
       this.active.set(key, task);
       if (!existing) this.notifyTaskStart(task, settings);
       if (observationChanged && task.uiStatus === "need_reply") this.notifyWaitingInput(task, settings);
@@ -415,9 +431,11 @@ export class LongTaskReplyScheduler {
     const routes = this.externalNotificationRoutes(settings);
     const observations = snapshot?.tasks.filter((observation) =>
       observation.confidence === "event"
+      && !observation.botOrigin
       && observation.surface !== "internal"
       && observation.source !== "app-event"
       && observation.source !== "delegation"
+      && observation.taskScope === "root"
       && !isCodexDesktopTask(observation)
       && (observation.state === "running" || observation.state === "needs-input"),
     ) ?? [];
@@ -455,7 +473,7 @@ export class LongTaskReplyScheduler {
         unchangedBackoffLevel: 0,
         status,
         phase: 1,
-        detail: observation.detail,
+        detail: progressDetailForObservation(observation),
         startNotified: false,
         startNoticePending: false,
         startNoticeRetryAt: 0,
@@ -479,13 +497,14 @@ export class LongTaskReplyScheduler {
         task.startNoticeRetryAt = 0;
         if (!task.sending) this.schedule(task, 0);
       }
-      const observationChanged = Boolean(existing && (task.status !== status || task.detail !== observation.detail));
+      const detail = progressDetailForObservation(observation);
+      const observationChanged = Boolean(existing && (task.status !== status || task.detail !== detail));
       if (observationChanged) {
         task.phase = Math.min(99, task.phase + 1);
         task.unchangedBackoffLevel = 0;
       }
       task.status = status;
-      task.detail = observation.detail;
+      task.detail = detail;
       this.active.set(key, task);
       if (!existing) this.notifyTaskStart(task, settings);
       if (observationChanged && task.uiStatus === "need_reply") this.notifyWaitingInput(task, settings);
@@ -503,7 +522,7 @@ export class LongTaskReplyScheduler {
     }
   }
 
-  private updateStatus(target: LongTaskReplyTarget, status: ChannelAgentStatus, detail: string): void {
+  private updateStatus(target: LongTaskReplyTarget, status: ChannelAgentStatus, detail: string, botOrigin?: AgentTaskObservation["botOrigin"]): void {
     const settings = this.options.getSettings();
     const key = taskKey(target);
     if (TERMINAL_STATUSES.has(status)) {
@@ -517,6 +536,7 @@ export class LongTaskReplyScheduler {
     const task: ActiveLongTask = existing ?? {
       key,
       kind: "channel",
+      botOrigin,
       target,
       uiStatus: uiStatusForChannel(status),
       startedAt: Date.now(),
@@ -533,6 +553,7 @@ export class LongTaskReplyScheduler {
       sending: false,
       waitingNoticeFingerprint: "",
     };
+    task.botOrigin = botOrigin ?? task.botOrigin;
     task.target = target;
     task.uiStatus = uiStatusForChannel(status);
     const statusChanged = existing && (task.status !== status || task.detail !== detail);
@@ -554,14 +575,26 @@ export class LongTaskReplyScheduler {
     }
   }
 
+  private publishTaskNotification(task: ActiveLongTask, text: string, delivered: boolean): void {
+    this.options.publish({
+      type: "task-notification",
+      channelId: task.target.channelId,
+      platform: task.target.platform,
+      conversationId: task.target.conversationId,
+      messageId: task.target.messageId,
+      text,
+      delivered,
+    });
+  }
+
   private notifyTaskStart(task: ActiveLongTask, settings: PetSettings): void {
+    if (notificationModeForTask(task, settings) === "completion") return;
     if (task.startNotified) return;
     if (task.startNoticePending) return;
     if (Date.now() < task.startNoticeRetryAt) return;
     // 仅在发送被接受后才置位 startNotified：失败保留 pending=false，
     // 由后续生命周期 tick 重试启动通知，不会重复发送（在途有 pending 护栏）。
     task.startNoticePending = true;
-    void settings;
     const text = renderTemplate("", task);
     void this.options.send(task.target, {
       conversationId: task.target.conversationId,
@@ -569,7 +602,9 @@ export class LongTaskReplyScheduler {
       replyToMessageId: task.target.messageId,
       contextToken: task.target.contextToken,
       text,
+      eventType: "task-notification",
     }).then((delivered) => {
+      this.publishTaskNotification(task, text, delivered);
       if (!delivered) {
         task.startNoticePending = false;
         task.startNoticeRetryAt = Date.now() + 60_000;
@@ -579,27 +614,19 @@ export class LongTaskReplyScheduler {
       task.startNotified = true;
       task.startNoticePending = false;
       task.startNoticeRetryAt = 0;
-      this.options.publish({
-        type: "reply",
-        channelId: task.target.channelId,
-        platform: task.target.platform,
-        conversationId: task.target.conversationId,
-        messageId: task.target.messageId,
-        text,
-        delivered: true,
-      });
     }).catch((error) => {
       task.startNoticePending = false;
       task.startNoticeRetryAt = Date.now() + 60_000;
       console.warn("Unable to send task start notice.", error);
+      this.publishTaskNotification(task, text, false);
     });
   }
 
   private notifyWaitingInput(task: ActiveLongTask, settings: PetSettings): void {
+    if (notificationModeForTask(task, settings) === "completion") return;
     const fingerprint = `need_reply\u0000${task.detail}`;
     if (task.waitingNoticeFingerprint === fingerprint || task.sending) return;
     task.waitingNoticeFingerprint = fingerprint;
-    void settings;
     const text = renderTemplate("", { ...task, uiStatus: "need_reply" });
     void this.options.send(task.target, {
       conversationId: task.target.conversationId,
@@ -607,31 +634,25 @@ export class LongTaskReplyScheduler {
       replyToMessageId: task.target.messageId,
       contextToken: task.target.contextToken,
       text,
+      eventType: "task-notification",
     }).then((delivered) => {
+      this.publishTaskNotification(task, text, delivered);
       if (delivered) {
         task.lastSentAt = Date.now();
-        this.options.publish({
-          type: "reply",
-          channelId: task.target.channelId,
-          platform: task.target.platform,
-          conversationId: task.target.conversationId,
-          messageId: task.target.messageId,
-          text,
-          delivered: true,
-        });
       } else {
         console.warn(`[LongTaskReply] waiting-input delivery failed ${task.kind} ${task.target.platform}`);
       }
     }).catch((error) => {
       console.warn("Unable to send waiting-input notice.", error);
+      this.publishTaskNotification(task, text, false);
     });
   }
 
   private notifyWaiting(task: ActiveLongTask, settings: PetSettings): void {
+    if (notificationModeForTask(task, settings) === "completion") return;
     const fingerprint = `waiting\u0000${task.detail}`;
     if (task.waitingNoticeFingerprint === fingerprint || task.sending) return;
     task.waitingNoticeFingerprint = fingerprint;
-    void settings;
     const text = renderTemplate("", { ...task, uiStatus: "waiting" });
     void this.options.send(task.target, {
       conversationId: task.target.conversationId,
@@ -639,23 +660,17 @@ export class LongTaskReplyScheduler {
       replyToMessageId: task.target.messageId,
       contextToken: task.target.contextToken,
       text,
+      eventType: "task-notification",
     }).then((delivered) => {
+      this.publishTaskNotification(task, text, delivered);
       if (delivered) {
         task.lastSentAt = Date.now();
-        this.options.publish({
-          type: "reply",
-          channelId: task.target.channelId,
-          platform: task.target.platform,
-          conversationId: task.target.conversationId,
-          messageId: task.target.messageId,
-          text,
-          delivered: true,
-        });
       } else {
         console.warn(`[LongTaskReply] waiting delivery failed ${task.kind} ${task.target.platform}`);
       }
     }).catch((error) => {
       console.warn("Unable to send waiting notice.", error);
+      this.publishTaskNotification(task, text, false);
     });
   }
 
@@ -742,29 +757,23 @@ export class LongTaskReplyScheduler {
         replyToMessageId: task.target.messageId,
         contextToken: task.target.contextToken,
         text,
+        eventType: "task-notification",
       });
       task.lastSentAt = Date.now();
+      this.publishTaskNotification(task, text, delivered);
       if (delivered) {
         task.lastSentFingerprint = fingerprint;
         task.unchangedBackoffLevel = phaseChanged
           ? 0
           : Math.min(task.unchangedBackoffLevel + 1, MAX_UNCHANGED_BACKOFF_LEVEL);
         console.info(`[LongTaskReply] delivered ${task.kind} ${task.target.platform} phase=${task.phase} reason=${phaseChanged ? "phase-change" : "backoff-heartbeat"} backoff=${task.unchangedBackoffLevel}`);
-        this.options.publish({
-          type: "reply",
-          channelId: task.target.channelId,
-          platform: task.target.platform,
-          conversationId: task.target.conversationId,
-          messageId: task.target.messageId,
-          text,
-          delivered: true,
-        });
       } else {
         console.warn(`[LongTaskReply] delivery failed ${task.kind} ${task.target.platform} phase=${task.phase}`);
       }
     } catch (error) {
       task.lastSentAt = Date.now();
       console.warn("Unable to send long-task progress reply.", error);
+      this.publishTaskNotification(task, text, false);
     } finally {
       task.sending = false;
       if (this.active.get(key) === task) {

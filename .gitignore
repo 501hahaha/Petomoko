@@ -4,6 +4,7 @@ node_modules/
 # ---- Build output ----
 out/
 dist/
+/electron.vite.config.*.mjs
 
 # ---- Local-only product architecture notes ----
 docs/private-plans/
@@ -24,6 +25,7 @@ release/
 # ---- Local tooling state ----
 .codex/
 .claude/
+/graphify-out/
 
 # ---- Runtime data: credentials, sessions, databases, backups, logs ----
 *.log

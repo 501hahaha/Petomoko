@@ -78,8 +78,8 @@ export class FeishuQrLoginManager {
         source: "penguin-desktop-pet",
         createOnly: true,
         appPreset: {
-          name: active.displayName || "小企鹅飞书助手",
-          desc: "连接小企鹅桌宠 Agent 的飞书机器人",
+          name: active.displayName || "Petomoko 飞书助手",
+          desc: "连接 Petomoko Agent 的飞书机器人",
         },
         addons: {
           preset: false,

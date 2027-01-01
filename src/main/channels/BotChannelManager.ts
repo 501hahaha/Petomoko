@@ -84,8 +84,26 @@ export class BotChannelManager {
   }
 
   async send(channelId: string, message: OutboundMessage): Promise<boolean> {
+    const result = await this.sendDetailed(channelId, message);
+    return result.ok;
+  }
+
+  /**
+   * Structured counterpart to send(). Keep the old boolean API as a wrapper so
+   * existing channel callers remain compatible while diagnostics can tell a
+   * missing target from an SDK delivery failure.
+   */
+  async sendDetailed(channelId: string, message: OutboundMessage): Promise<ChannelSendResult> {
     const adapter = this.adapters.get(channelId);
-    if (!adapter) return false;
+    if (!adapter) {
+      return {
+        ok: false,
+        detail: CHANNEL_NOT_FOUND,
+        retryable: false,
+        errorCategory: "target",
+        attempts: 0,
+      };
+    }
     const previous = this.sendQueues.get(channelId) ?? Promise.resolve();
     let resolveQueue!: () => void;
     const queued = new Promise<void>((resolve) => { resolveQueue = resolve; });
@@ -93,7 +111,7 @@ export class BotChannelManager {
     this.sendQueues.set(channelId, chain);
     try {
       await previous;
-      return await this.sendWhenReady(adapter, message);
+      return await this.sendWhenReadyDetailed(adapter, message);
     } finally {
       resolveQueue();
       if (this.sendQueues.get(channelId) === chain) this.sendQueues.delete(channelId);
@@ -135,19 +153,59 @@ export class BotChannelManager {
   }
 
   private async sendWhenReady(adapter: BotChannelAdapter, message: OutboundMessage): Promise<boolean> {
+    const result = await this.sendWhenReadyDetailed(adapter, message);
+    return result.ok;
+  }
+
+  private async sendWhenReadyDetailed(adapter: BotChannelAdapter, message: OutboundMessage): Promise<ChannelSendResult> {
+    let lastResult: ChannelSendResult = {
+      ok: false,
+      detail: `${adapter.channelId} 尚未连接`,
+      retryable: true,
+      errorCategory: "connection",
+      attempts: 0,
+    };
     for (let attempt = 0; attempt < SEND_RETRY_DELAYS_MS.length; attempt += 1) {
       const delay = SEND_RETRY_DELAYS_MS[attempt];
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      lastResult.attempts = attempt + 1;
       const ready = await this.ensureReady(adapter, attempt > 0);
-      if (!ready) continue;
+      if (!ready) {
+        lastResult = {
+          ok: false,
+          detail: `${adapter.channelId} 尚未连接`,
+          retryable: true,
+          errorCategory: "connection",
+          attempts: attempt + 1,
+        };
+        continue;
+      }
       try {
-        if (await adapter.send(message)) return true;
+        const result = adapter.sendDetailed
+          ? await adapter.sendDetailed(message)
+          : {
+              ok: await adapter.send(message),
+              detail: "通道消息已发送",
+              retryable: true,
+              errorCategory: "delivery" as const,
+            };
+        lastResult = { ...result, attempts: attempt + 1 };
+        if (result.ok) return lastResult;
+        if (result.retryable === false) return lastResult;
       } catch (error) {
         console.warn(`[BotChannelManager] send failed for ${adapter.channelId}:`, error);
+        lastResult = {
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          retryable: true,
+          errorCategory: "delivery",
+          attempts: attempt + 1,
+        };
       }
+      if (adapter.shouldRetrySend?.() === false) return lastResult;
       if (attempt === 0) await this.reconnect(adapter.channelId);
     }
-    return false;
+    return lastResult;
   }
 
   private async sendMediaWhenReady(adapter: BotChannelAdapter, message: OutboundMediaMessage): Promise<ChannelSendResult> {
@@ -167,6 +225,7 @@ export class BotChannelManager {
         lastResult = { ok: false, detail: error instanceof Error ? error.message : String(error), retryable: true };
         console.warn(`[BotChannelManager] media send failed for ${adapter.channelId}:`, error);
       }
+      if (adapter.shouldRetrySend?.() === false) return lastResult;
       if (attempt === 0) await this.reconnect(adapter.channelId);
     }
     return lastResult;

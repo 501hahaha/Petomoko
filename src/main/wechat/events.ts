@@ -1,4 +1,5 @@
 import type { PetState } from "../../pet/PetStateMachine";
+import type { BotTaskOrigin } from "../channels/types";
 
 export type AgentStatus =
   | "starting"
@@ -55,8 +56,9 @@ export type WeChatEvent =
   | { type: "blocked"; from: string }
   | { type: "qr-login"; status: WeChatQrLoginStatus; detail: string; qrDataUrl?: string; accountId?: string }
   | { type: "thinking"; detail: string }
-  | { type: "agent-status"; status: AgentStatus; detail: string; from?: string; messageId?: string }
+  | { type: "agent-status"; status: AgentStatus; detail: string; from?: string; messageId?: string; botOrigin?: BotTaskOrigin }
   | { type: "reply"; to: string; text: string }
+  | { type: "task-notification"; to: string; text: string; delivered: boolean; messageId?: string }
   | { type: "error"; message: string; category?: WeChatErrorCategory };
 
 export interface WeChatActions {

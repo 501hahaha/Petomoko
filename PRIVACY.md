@@ -1,6 +1,6 @@
 # Privacy notes
 
-Penguin Desktop Pet is designed as a local-first desktop application. It does not intentionally send telemetry to a project-owned analytics service in the current preview.
+Petomoko is designed as a local-first desktop application. It does not intentionally send telemetry to a project-owned analytics service in the current preview.
 
 ## Data stored locally
 
@@ -11,6 +11,8 @@ You can disable chat-history persistence in settings. Deleting the application-d
 ## Data sent to other services
 
 When you enable a messaging channel or Agent provider, the application sends the data required for that configured integration to the corresponding service. This can include message text, media, account identifiers, prompts, and Agent results. Those services have their own terms, retention, and privacy policies.
+
+Project Hub can send selected source excerpts to your configured Agent for analysis. Optional task notifications can include screenshots and workspace information. Check your channel and display settings before enabling these features.
 
 The project does not control third-party provider handling. Review the provider documentation before enabling a channel, and do not connect accounts that you are not authorized to operate.
 

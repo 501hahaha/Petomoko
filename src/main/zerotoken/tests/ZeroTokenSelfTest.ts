@@ -30,6 +30,7 @@ export interface ZeroTokenSelfTestOptions {
 function testSettings(): ZeroTokenSettings {
   return {
     enabled: true,
+    mode: "chat-only",
     provider: CHATGPT_PROVIDER,
     // Phase 2 never reads these legacy Runtime fields. They are supplied only
     // to satisfy the existing persisted settings contract.

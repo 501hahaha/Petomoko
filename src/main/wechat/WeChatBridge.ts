@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -21,16 +21,21 @@ import {
   type WeChatMessage,
   type WeChatSession,
 } from "./iLinkClient";
-import { ChatHistoryStore, isLiveStateQuery, type RecentChatMessage } from "./chatHistory";
+import { ChatHistoryStore, isLiveStateQuery, stableHistoryDigest, type ChatHistoryEventType, type ChatHistoryScanCursor, type MemoryChatHistoryPage, type RecentChatMessage } from "./chatHistory";
 import { credentialId, WeChatCredentialStore } from "./credentialStore";
-import { WeChatEventLog } from "./eventLog";
+import { WeChatEventLog, type DeliveryEventType } from "./eventLog";
 import { loginWithQr } from "./qrLogin";
 import { extractMediaDirective, generateReply, shutdownAgents } from "./replyGenerator";
+import { readBilibiliRequest } from "./biliPluginReply";
+import { REALTIME_CHAT_INSTRUCTION, shouldUseRealtimeChat } from "./realtimeChatPolicy";
 import type { ChannelSendResult, OutboundMediaMessage, OutboundMessage } from "../channels/types";
-import { normalizeSafeText } from "../agents/orchestrationTypes";
+import type { BotTaskOrigin } from "../channels/types";
+import { normalizeSafeText, type AgentTaskNotificationTargetRef } from "../agents/orchestrationTypes";
 import { prefixWorkspaceReply } from "../agents/workspaceReply";
+import { agentFailureFeedback } from "../channels/agentFailureFeedback";
 import { captureDesktopScreenshot } from "../media/DesktopCaptureService";
 import type { AgentWindowSnapshot } from "../media/AgentWindowTracker";
+import type { ComputerUseOrigin, ComputerUseTurnContext } from "../pet/computerUseTypes";
 import { elapsedSecondsBetween, formatAgentEventNotification } from "../pet/taskNotificationFormatter";
 import {
   inferAction,
@@ -53,13 +58,19 @@ const INBOUND_MESSAGE_DEDUPE_TTL_MS = 10 * 60 * 1000;
 /** 无 wire id 的兜底去重窗口：只覆盖服务端短窗重投，避免吞掉正常重复消息。 */
 const INBOUND_MESSAGE_FALLBACK_DEDUPE_TTL_MS = 30_000;
 const MAX_PROCESSED_INBOUND_MESSAGES = 2048;
-type WeChatRuntimeSettings = Pick<PetSettings, "agentProvider" | "activeAgentId" | "agentConfigs" | "wechatTokenFile" | "wechatEnabled" | "wechatAllowedUserIds" | "agentPermissionPolicy" | "saveChatHistory" | "codexSandboxMode" | "petName" | "userName" | "screenCaptureDisplayId" | "zeroToken"> & {
+type WeChatRuntimeSettings = Pick<PetSettings, "agentProvider" | "activeAgentId" | "agentConfigs" | "wechatTokenFile" | "wechatEnabled" | "wechatAllowedUserIds" | "agentPermissionPolicy" | "saveChatHistory" | "codexSandboxMode" | "petName" | "userName" | "screenCaptureDisplayId" | "zeroToken" | "realtimeChatEnabled"> & {
   agentConfigFor?: () => AgentConfig;
+  botTaskOriginFor?: (agent: AgentConfig, accountId: string) => BotTaskOrigin | undefined;
   captureDisplayForAgent?: (agent: AgentConfig) => Promise<AgentWindowSnapshot | null>;
   memoryContextFor?: (userId: string, query?: string) => string;
+  memoryMetadataFor?: (userId: string, messageId: string, agentId?: string) => { eventKey: string; ownerKey: string; source: "wechat"; agentId?: string };
   rememberExplicit?: (userId: string, text: string) => { ok: boolean; detail: string; entry?: { content: string }; entries?: Array<{ content: string }> } | null;
   forgetExplicit?: (userId: string, text: string) => { ok: boolean; detail: string } | null;
   observeMemory?: (userId: string, userMessage: string, assistantMessage: string, agentConfig: AgentConfig, messageId?: string) => void;
+  handleComputerUseApproval?: (origin: ComputerUseOrigin, text: string) => { handled: boolean; reply?: string };
+  /** Codex 5-hour monitor: consume "继续"/code replies before normal Agent routing. */
+  handleCodexFiveHourReply?: (origin: ComputerUseOrigin, text: string) => { handled: boolean; reply?: string };
+  replyToBilibiliRequest?: (text: string) => Promise<string | null>;
 };
 
 export interface WeChatDelegationHandler {
@@ -70,12 +81,28 @@ export interface WeChatDelegationHandler {
     preview: AgentDelegationPreview,
     parentConversationId: string,
     onCompletion: (completion: AgentDelegationCompletion) => Promise<void> | void,
+    notificationTarget?: AgentTaskNotificationTargetRef,
+    botOrigin?: BotTaskOrigin,
   ) => { ok: boolean; detail: string };
 }
 
 function requiresWeChatContextRefresh(message: string): boolean {
   return /(?:ret|errcode|retcode)=-(?:2|14)\b/i.test(message)
     || /(?:context|session).*(?:expired|timeout|invalid|stale)/i.test(message);
+}
+
+function normalizeProtocolString(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value).trim();
+  return "";
+}
+
+interface WeChatContextSendResult {
+  ok: boolean;
+  skipped?: boolean;
+  contextStale?: boolean;
+  firstContextFailure?: boolean;
+  error?: string;
 }
 
 function agentDisplayName(provider: PetSettings["agentProvider"]): string {
@@ -103,6 +130,7 @@ export class WeChatBridge {
   private pollPromise: Promise<void> | null = null;
   private getUpdatesBuf = "";
   private readonly listeners = new Set<WeChatEventListener>();
+  private readonly botOriginsByMessage = new Map<string, BotTaskOrigin>();
   private readonly history: ChatHistoryStore;
   private readonly credentials: WeChatCredentialStore;
   private readonly eventLog: WeChatEventLog;
@@ -149,6 +177,7 @@ export class WeChatBridge {
       codexSandboxMode: "read-only",
       screenCaptureDisplayId: "",
       zeroToken: defaultZeroTokenSettings(),
+      realtimeChatEnabled: false,
     }),
     historyFile = join(homedir(), ".cc-weixin", "penguin-chat-history.json"),
     credentialsFile = join(homedir(), ".cc-weixin", "penguin-credentials.json"),
@@ -174,17 +203,21 @@ export class WeChatBridge {
     return this.pendingReplyCount > 0;
   }
 
+  get hasStaleContext(): boolean {
+    return this.connectionState === "connected" && this.staleContextUsers.size > 0;
+  }
+
   get status(): WeChatStatus {
     const accountId = this.session?.accountId || undefined;
     let detail: string;
     switch (this.connectionState) {
       case "connecting":
         detail = accountId
-          ? `历史会话已恢复，正在连接微信 Bot（Bot: ${accountId}）…`
+          ? "历史会话已恢复，正在连接微信 Bot…"
           : "正在连接微信 Bot…";
         break;
       case "connected":
-        detail = `已连接（Bot: ${accountId || "微信"}）`;
+        detail = "已连接";
         break;
       case "paused":
         detail = "已暂停接收消息";
@@ -208,7 +241,7 @@ export class WeChatBridge {
     }
 
     if (this.connectionState === "connected" && this.staleContextUsers.size > 0) {
-      detail = "\u5df2\u8fde\u63a5\uff0c\u4f46\u5386\u53f2\u4f1a\u8bdd\u4e0a\u4e0b\u6587\u5df2\u5931\u6548\uff1b\u4e3b\u52a8\u901a\u77e5\u4f1a\u7ee7\u7eed\u5c1d\u8bd5\u53d1\u9001";
+      detail = "已连接，但历史会话上下文已失效；已保留通知，等待同一账号收到下一条入站消息刷新 iLink 会话上下文后再尝试发送";
     }
 
     return {
@@ -539,7 +572,9 @@ export class WeChatBridge {
 
   /** 当前会话的账号身份：accountId 优先，兼容旧会话文件回退到 userId；未连接时为空。 */
   get accountIdentity(): string {
-    return this.session ? (this.session.accountId || this.session.userId) : "";
+    return this.session
+      ? normalizeProtocolString(this.session.accountId) || normalizeProtocolString(this.session.userId)
+      : "";
   }
 
   /** 当前激活会话的 token 文件（配置账号 id 即其 hash），供通知目标按真实账号归属。 */
@@ -549,7 +584,7 @@ export class WeChatBridge {
 
   /** 二维码授权时返回的微信用户，是单 Bot 模式下的默认收件人。 */
   get defaultConversationId(): string {
-    return this.session?.userId?.trim() ?? "";
+    return normalizeProtocolString(this.session?.userId);
   }
 
   private markSessionChanged(): void {
@@ -573,6 +608,176 @@ export class WeChatBridge {
     return previous.catch(() => undefined).then(task).finally(release);
   }
 
+  private resolveContextToken(target: string, suppliedContextToken: unknown): string {
+    if (this.staleContextUsers.has(target) || this.contextlessFallbackUsers.has(target)) return "";
+    return normalizeProtocolString(suppliedContextToken)
+      || normalizeProtocolString(this.contextTokensByUser.get(target))
+      || (target === this.lastFrom ? normalizeProtocolString(this.lastContextToken) : "");
+  }
+
+  /**
+   * 发送普通文本并处理一次受控的上下文恢复。
+   * 普通会话只允许当前 session.userId 或最近入站的 lastFrom 做无 context_token 重试；
+   * 账号严格匹配的后台通知可显式开启一次主动无上下文尝试。
+   */
+  private async sendWithContextRecovery(
+    session: WeChatSession,
+    target: string,
+    suppliedContextToken: unknown,
+    expectedEpoch: number,
+    send: (contextToken: string) => Promise<void>,
+    allowContextlessFallback = false,
+    eventType: DeliveryEventType = "reply",
+  ): Promise<WeChatContextSendResult> {
+    if (expectedEpoch !== this.sessionEpoch || this.session !== session) {
+      this.recordDelivery(eventType, "skipped", false, target, "微信会话已切换或断开", "target");
+      return { ok: false, skipped: true };
+    }
+    const wasStale = this.staleContextUsers.has(target);
+    const contextToken = this.resolveContextToken(target, suppliedContextToken);
+    try {
+      await send(contextToken);
+      this.recordDelivery(eventType, "delivered", true, target, contextToken ? "已发送" : "已发送（无上下文）");
+      if (wasStale && !contextToken) {
+        this.contextlessFallbackUsers.add(target);
+        this.staleContextUsers.delete(target);
+        this.emitConnectionIfChanged();
+      }
+      return { ok: true };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.recordDelivery(eventType, "failed", false, target, detail, requiresWeChatContextRefresh(detail) ? "target" : "delivery");
+      if (!requiresWeChatContextRefresh(detail)) return { ok: false, error: detail };
+      if (expectedEpoch !== this.sessionEpoch || this.session !== session) return { ok: false, skipped: true };
+
+      const isKnownCurrentConversation = allowContextlessFallback
+        || target === normalizeProtocolString(session.userId)
+        || target === this.lastFrom;
+      this.contextTokensByUser.delete(target);
+      if (target === this.lastFrom) this.lastContextToken = "";
+
+      if (contextToken && isKnownCurrentConversation && !this.contextlessFallbackUsers.has(target)) {
+        if (expectedEpoch !== this.sessionEpoch || this.session !== session) return { ok: false, skipped: true };
+        this.contextlessFallbackUsers.add(target);
+        try {
+          await send("");
+          this.recordDelivery(eventType, "delivered", true, target, "已发送（无上下文恢复）");
+          this.staleContextUsers.delete(target);
+          this.emitConnectionIfChanged();
+          return { ok: true };
+        } catch (fallbackError) {
+          const fallbackDetail = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+          this.recordDelivery(eventType, "failed", false, target, fallbackDetail, requiresWeChatContextRefresh(fallbackDetail) ? "target" : "delivery");
+          this.markStaleContext(target);
+          return {
+            ok: false,
+            contextStale: true,
+            firstContextFailure: true,
+            error: fallbackDetail,
+          };
+        }
+      }
+
+      const firstContextFailure = this.markStaleContext(target);
+      return { ok: false, contextStale: true, firstContextFailure, error: detail };
+    }
+  }
+
+  private sendTextWithContextRecovery(
+    session: WeChatSession,
+    target: string,
+    text: string,
+    suppliedContextToken: unknown,
+    expectedEpoch: number,
+    allowContextlessFallback = false,
+    eventType: DeliveryEventType = "reply",
+  ): Promise<WeChatContextSendResult> {
+    return this.sendWithContextRecovery(
+      session,
+      target,
+      suppliedContextToken,
+      expectedEpoch,
+      (contextToken) => sendTextMessage(this.config, session, target, text, contextToken),
+      allowContextlessFallback,
+      eventType,
+    );
+  }
+
+  private async sendImageWithContextRecovery(
+    session: WeChatSession,
+    target: string,
+    source: string,
+    suppliedContextToken: unknown,
+    caption: string | undefined,
+    expectedEpoch: number,
+    eventType: DeliveryEventType = "media",
+  ): Promise<WeChatContextSendResult> {
+    if (caption?.trim()) {
+      const captionResult = await this.sendTextWithContextRecovery(
+        session,
+        target,
+        caption.trim(),
+        suppliedContextToken,
+        expectedEpoch,
+        false,
+        eventType,
+      );
+      if (!captionResult.ok) return captionResult;
+    }
+    return this.sendWithContextRecovery(
+      session,
+      target,
+      suppliedContextToken,
+      expectedEpoch,
+      (contextToken) => sendImageMessage(this.config, session, target, source, contextToken),
+      false,
+      eventType,
+    );
+  }
+
+  private markStaleContext(target: string): boolean {
+    const firstFailure = !this.staleContextUsers.has(target);
+    this.staleContextUsers.add(target);
+    this.emitConnectionIfChanged();
+    return firstFailure;
+  }
+
+  private recordDelivery(
+    eventType: DeliveryEventType,
+    status: "delivered" | "failed" | "skipped",
+    delivered: boolean,
+    target: string,
+    detail = "",
+    errorCategory?: string,
+  ): void {
+    this.eventLog.recordDelivery({
+      eventType,
+      status,
+      delivered,
+      accountId: this.accountIdentity || this.config.tokenFile,
+      target,
+      detail,
+      errorCategory,
+    });
+  }
+
+  private reportContextSendFailure(
+    result: WeChatContextSendResult,
+    prefix: string,
+  ): void {
+    if (result.skipped || result.contextStale && !result.firstContextFailure) return;
+    if (result.contextStale) {
+      const detail = "微信通道已连接，但历史会话上下文已失效；已保留通知，等待同一账号收到下一条入站消息刷新 iLink 会话上下文后再尝试发送";
+      console.warn(`[WeChatBridge] ${detail}`);
+      this.emit({ type: "error", message: `发送失败：${detail}`, category: "target" });
+      return;
+    }
+    if (result.error) {
+      console.warn("[WeChatBridge] reply send rejected:", result.error);
+      this.emit({ type: "error", message: `${prefix}${result.error}`, category: "delivery" });
+    }
+  }
+
   private enqueueSessionTransition<T>(task: () => Promise<T>): Promise<T> {
     const previous = this.sessionTransition;
     let release!: () => void;
@@ -592,23 +797,44 @@ export class WeChatBridge {
     session = this.session,
   ): Promise<ChannelSendResult> {
     const target = message.conversationId || this.lastFrom || this.defaultConversationId;
-    if (!target) return { ok: false, detail: "微信尚未建立可回复的会话，请先向机器人发送一条消息", retryable: false };
-    if (!session || !this.status.connected) return { ok: false, detail: "微信机器人尚未连接，媒体暂未发送", retryable: true };
+    if (!target) {
+      this.recordDelivery("media", "failed", false, "", "微信尚未建立可回复的会话", "target");
+      return { ok: false, detail: "微信尚未建立可回复的会话，请先向机器人发送一条消息", retryable: false };
+    }
+    if (!session || !this.status.connected) {
+      this.recordDelivery("media", "failed", false, target, "微信机器人尚未连接", "connection");
+      return { ok: false, detail: "微信机器人尚未连接，媒体暂未发送", retryable: true };
+    }
     if (message.media.kind !== "image") {
+      this.recordDelivery("media", "failed", false, target, "当前媒体类型不受支持", "target");
       return { ok: false, detail: "微信当前 iLink Bot 实现仅打通图片媒体发送；文件发送在现有协议实现中不可用。请改用支持文件发送的 QQ 或飞书通道。", retryable: false };
     }
     return this.enqueueSend(async () => {
       if (epoch !== this.sessionEpoch || this.session !== session) {
+        this.recordDelivery("media", "skipped", false, target, "微信会话已切换或断开", "target");
         return { ok: false, detail: "微信会话已切换或断开，图片未发送", retryable: true };
       }
-      try {
-        await sendImageMessage(this.config, session, target, message.media.source, message.contextToken, message.media.caption);
+      const result = await this.sendImageWithContextRecovery(
+        session,
+        target,
+        message.media.source,
+        message.contextToken,
+        message.media.caption,
+        epoch,
+      );
+      if (result.ok) {
         return { ok: true, detail: "微信图片已发送" };
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        this.emit({ type: "error", message: `微信媒体发送失败：${detail}`, category: "delivery" });
-        return { ok: false, detail, retryable: true };
       }
+      this.reportContextSendFailure(result, "微信媒体发送失败：");
+      return {
+        ok: false,
+        detail: result.contextStale
+          ? "微信会话上下文已失效，图片暂未发送"
+          : result.skipped
+            ? "微信会话已切换或断开，图片未发送"
+            : result.error ?? "微信图片发送失败",
+        retryable: true,
+      };
     });
   }
 
@@ -618,83 +844,62 @@ export class WeChatBridge {
     contextToken = "",
     expectedAccountId = "",
     historyProvider?: AgentProvider,
+    emitReplyEvent = true,
+    allowContextlessFallback = false,
+    eventType: Exclude<DeliveryEventType, "media"> = "reply",
   ): Promise<boolean> {
     const target = to.trim() || this.defaultConversationId;
     if (!target) {
+      this.recordDelivery(eventType, "failed", false, "", "还没有建立机器人对话", "target");
       this.emit({ type: "error", message: "还没有建立机器人对话，请先向机器人发送一条消息", category: "target" });
       return false;
     }
     if (!this.config.enabled || !this.session || !this.status.connected) {
+      this.recordDelivery(eventType, "failed", false, target, "微信机器人尚未连接", "connection");
       this.emit({ type: "error", message: "微信机器人尚未连接，正在等待可用会话", category: "connection" });
       return false;
     }
-    // 目标会话若绑定在另一微信账号下，拒绝发送：不静默换账号、不跨账号复用
-    // 旧 context token。需新账号收到新入站消息后重新建立目标。
-    if (expectedAccountId && this.accountIdentity && expectedAccountId !== this.accountIdentity) {
+    // 目标会话若绑定在另一微信账号下，拒绝发送：不静默换账号、不跨账号复用旧
+    // context token。后台通知在账号严格匹配时可由调用方显式开启一次无上下文尝试。
+    if (expectedAccountId && expectedAccountId !== this.accountIdentity) {
+      this.recordDelivery(eventType, "failed", false, target, "微信账号不匹配", "target");
       console.warn("[WeChatBridge] reply target belongs to another WeChat account; delivery refused (send a new message to re-establish)");
       return false;
     }
     const trimmed = text.trim();
-    if (!trimmed) return false;
-    // 历史 token 失效后仍允许主动通知继续走无 context_token 的发送路径。
-    // 新入站消息会刷新 token，但主动通知不应被强制绑定到用户再次发消息。
-    const resolvedContextToken = this.staleContextUsers.has(target)
-      ? ""
-      : contextToken || this.contextTokensByUser.get(target) || (target === this.lastFrom ? this.lastContextToken : "");
-
+    if (!trimmed) {
+      this.recordDelivery(eventType, "failed", false, target, "消息内容为空", "target");
+      return false;
+    }
+    // A queued task notification may retry through the shared channel manager;
+    // only that explicitly account-bound path may make one contextless fallback.
+    // Normal conversational replies still require a current/known conversation.
     // 捕获发起时的会话代际：排队期间发生切换/登出/重连则丢弃，不借新会话发送。
     const epoch = this.sessionEpoch;
     const session = this.session;
     return this.enqueueSend(async () => {
-      if (epoch !== this.sessionEpoch || this.session !== session) return false;
-      try {
-        await sendTextMessage(this.config, session, target, trimmed, resolvedContextToken);
-        this.recordAssistantMessage(target, trimmed, historyProvider);
-        this.emit({ type: "reply", to: target, text: trimmed });
-        return true;
-      } catch (err) {
-        const message = (err as Error).message;
-        if (requiresWeChatContextRefresh(message)) {
-          this.contextTokensByUser.delete(target);
-          if (target === this.lastFrom) this.lastContextToken = "";
-
-          // The official client omits context_token when it is unavailable.
-          // Retry once without the expired token for the current/default
-          // conversation (including the last inbound conversation), while
-          // still refusing arbitrary historical targets.
-          const isKnownCurrentConversation = target === session.userId.trim()
-            || target === this.lastFrom
-            || this.contextTokensByUser.has(target);
-          const canUseContextlessFallback = isKnownCurrentConversation
-            && !this.contextlessFallbackUsers.has(target);
-          if (canUseContextlessFallback) {
-            this.contextlessFallbackUsers.add(target);
-            try {
-              await sendTextMessage(this.config, session, target, trimmed);
-              this.staleContextUsers.delete(target);
-              this.emitConnectionIfChanged(true);
-              this.recordAssistantMessage(target, trimmed, historyProvider);
-              this.emit({ type: "reply", to: target, text: trimmed });
-              return true;
-            } catch (fallbackError) {
-              console.warn("[WeChatBridge] contextless WeChat fallback rejected:", fallbackError instanceof Error ? fallbackError.message : String(fallbackError));
-            }
-          }
-
-          const firstFailure = !this.staleContextUsers.has(target);
-          this.staleContextUsers.add(target);
-          this.emitConnectionIfChanged(true);
-          if (firstFailure) {
-            const detail = "微信通道已连接，但历史会话上下文已失效；通知已保留并会自动重试";
-            console.warn(`[WeChatBridge] ${detail}`);
-            this.emit({ type: "error", message: `发送失败：${detail}`, category: "target" });
-          }
-          return false;
-        }
-        console.warn("[WeChatBridge] reply send rejected:", message);
-        this.emit({ type: "error", message: `发送失败：${message}`, category: "delivery" });
+      if (epoch !== this.sessionEpoch || this.session !== session) {
+        this.recordDelivery(eventType, "skipped", false, target, "微信会话已切换或断开", "target");
         return false;
       }
+      const result = await this.sendTextWithContextRecovery(
+        session,
+        target,
+        trimmed,
+          contextToken,
+          epoch,
+          allowContextlessFallback,
+          eventType,
+      );
+      if (result.ok) {
+        if (eventType !== "task-notification") {
+          this.recordAssistantMessage(target, trimmed, historyProvider, "agent", eventType);
+        }
+        if (emitReplyEvent) this.emit({ type: "reply", to: target, text: trimmed });
+        return true;
+      }
+      this.reportContextSendFailure(result, "发送失败：");
+      return false;
     });
   }
 
@@ -752,7 +957,7 @@ export class WeChatBridge {
   private async handleMessage(message: WeChatMessage): Promise<void> {
     if (message.message_type !== undefined && message.message_type !== 1) return;
 
-    const from = message.from_user_id ?? "";
+    const from = normalizeProtocolString(message.from_user_id);
     const text = extractText(message);
     if (!from || !text) return;
 
@@ -767,32 +972,55 @@ export class WeChatBridge {
     const messageSession = this.session;
 
     const runtimeSettings = this.getRuntimeSettings();
-    const allowedUserIds = runtimeSettings.wechatAllowedUserIds;
-    if (allowedUserIds.length > 0 && !allowedUserIds.includes(from)) {
-      this.emit({ type: "blocked", from });
+    const inboundContextToken = normalizeProtocolString(message.context_token);
+    const activeAgent = activeAgentConfig(runtimeSettings);
+    const computerUseOrigin: ComputerUseOrigin = {
+      platform: "wechat",
+      accountId: this.accountIdentity || runtimeSettings.wechatTokenFile || "active-account",
+      channelId: "wechat:active",
+      conversationId: from,
+      conversationType: "direct",
+      senderId: from,
+      agentId: activeAgent.id,
+      sessionGeneration: messageEpoch,
+    };
+    const computerUseApproval = runtimeSettings.handleComputerUseApproval?.(computerUseOrigin, text);
+    if (computerUseApproval?.handled) {
+      if (computerUseApproval.reply) await this.enqueueSend(async () => {
+        if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) return;
+        await this.sendTextWithContextRecovery(messageSession, from, computerUseApproval.reply!, inboundContextToken, messageEpoch, false, "reply");
+      });
       return;
     }
-
+    const fiveHourReply = runtimeSettings.handleCodexFiveHourReply?.(computerUseOrigin, text);
+    if (fiveHourReply?.handled) {
+      if (fiveHourReply.reply) await this.enqueueSend(async () => {
+        if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) return;
+        await this.sendTextWithContextRecovery(messageSession, from, fiveHourReply.reply!, inboundContextToken, messageEpoch, false, "reply");
+      });
+      return;
+    }
+    // 微信 Bot 与其他通道统一接收入站消息。旧的 wechatAllowedUserIds
+    // 字段仍保留用于配置兼容，但不再作为运行时拦截策略。
     this.lastFrom = from;
-    this.lastContextToken = message.context_token ?? "";
-    this.contextTokensByUser.set(from, this.lastContextToken);
+    this.lastContextToken = inboundContextToken;
+    this.contextTokensByUser.set(from, inboundContextToken);
     this.staleContextUsers.delete(from);
     this.contextlessFallbackUsers.delete(from);
-    this.emitConnectionIfChanged(true);
+    this.emitConnectionIfChanged();
     this.lastAction = inferAction(text);
     const memoryCapture = runtimeSettings.rememberExplicit?.(from, text) ?? null;
     const forgetCapture = runtimeSettings.forgetExplicit?.(from, text) ?? null;
     const conversationContext = this.getConversationContext(from, text);
-    const activeAgent = activeAgentConfig(runtimeSettings);
+    const botOrigin = runtimeSettings.botTaskOriginFor?.(activeAgent, this.accountIdentity);
     const formatReply = (value: string): string => prefixWorkspaceReply(value, activeAgent, this.config.agentWorkspace);
-    this.recordUserMessage(from, text);
     this.emit({
       type: "message",
       id: messageId,
       from,
       text,
       action: this.lastAction,
-      contextToken: this.lastContextToken,
+      contextToken: inboundContextToken,
       accountId: this.accountIdentity || undefined,
     });
 
@@ -804,16 +1032,32 @@ export class WeChatBridge {
         this.agentContextKey(from),
         (completion) => this.sendDelegationCompletion(
           from,
-          this.contextTokensByUser.get(from) ?? this.lastContextToken,
+          inboundContextToken,
           completion,
           messageEpoch,
           messageSession,
         ),
+        {
+          platform: "wechat",
+          channelId: "wechat:active",
+          conversationId: from,
+          conversationType: "direct",
+          messageId,
+          accountId: this.accountIdentity || undefined,
+        },
+        botOrigin,
       ) ?? { ok: false, detail: "委派服务尚未启动" }
       : null;
     const followUp = memoryCapture || forgetCapture || agentListText || delegationPreview
       ? null
       : this.delegationHandler?.followUp?.(this.agentContextKey(from), text) ?? null;
+    const realtimeChatTurn = shouldUseRealtimeChat(
+      runtimeSettings.realtimeChatEnabled,
+      "wechat",
+      text,
+      Boolean(memoryCapture || forgetCapture || agentListText || delegationPreview || followUp?.handled || isDesktopScreenshotRequest(text)),
+      readBilibiliRequest(text) !== null,
+    );
     const acknowledgement = formatReply(memoryCapture
       ? memoryCapture.ok
         ? `已记住：${(memoryCapture.entries ?? (memoryCapture.entry ? [memoryCapture.entry] : [])).map((entry) => entry.content).join("\n") || "这条信息"}`
@@ -833,29 +1077,53 @@ export class WeChatBridge {
         ? `已收到委派请求。${delegationResult.detail}；我会继续盯着目标 Agent 的真实进度。`
         : `这次委派还没有开始：${delegationResult.detail}`
       : `${runtimeSettings.petName}收到啦，先给${runtimeSettings.userName}报个到～我马上继续处理喵！`);
-    try {
-      const ackDelivered = await this.enqueueSend(async () => {
-        if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) return false;
-        await sendTextMessage(this.config, messageSession, from, acknowledgement, this.lastContextToken);
-        return true;
-      });
-      if (ackDelivered) this.emit({ type: "reply", to: from, text: acknowledgement });
-    } catch (error) {
-      this.emit({ type: "error", message: `即时回执发送失败：${(error as Error).message}`, category: "delivery" });
+    if (!realtimeChatTurn) {
+      try {
+        const ackDelivered = await this.enqueueSend(async () => {
+          if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) {
+            this.recordDelivery("ack", "skipped", false, from, "微信会话已切换或断开", "target");
+            return false;
+          }
+          const result = await this.sendTextWithContextRecovery(
+            messageSession,
+            from,
+            acknowledgement,
+            inboundContextToken,
+            messageEpoch,
+            false,
+            "ack",
+          );
+          if (!result.ok) this.reportContextSendFailure(result, "即时回执发送失败：");
+          return result.ok;
+        });
+        if (ackDelivered) this.emit({ type: "reply", to: from, text: acknowledgement });
+      } catch (error) {
+        this.emit({ type: "error", message: `即时回执发送失败：${(error as Error).message}`, category: "delivery" });
+      }
     }
 
     if (memoryCapture || forgetCapture || agentListText || delegationPreview || followUp?.handled) return;
 
+    if (botOrigin && !realtimeChatTurn) {
+      const statusKey = `${from}\u0000${messageId}`;
+      this.botOriginsByMessage.set(statusKey, botOrigin);
+      while (this.botOriginsByMessage.size > 256) {
+        const oldest = this.botOriginsByMessage.keys().next().value as string | undefined;
+        if (!oldest) break;
+        this.botOriginsByMessage.delete(oldest);
+      }
+    }
     const provider = activeAgent.provider;
-    this.emit({
+    if (!realtimeChatTurn) this.emit({
       type: "agent-status",
       status: "starting",
       detail: `${agentDisplayName(provider)} 正在启动……`,
       from,
       messageId,
+      botOrigin,
     });
     this.pendingReplyCount += 1;
-    void this.replyTo(from, stripControllerRoutingPrefix(text), this.lastContextToken, conversationContext, messageId, messageEpoch, messageSession).finally(() => {
+    void this.replyTo(from, stripControllerRoutingPrefix(text), inboundContextToken, conversationContext, messageId, messageEpoch, messageSession, activeAgent, realtimeChatTurn).finally(() => {
       this.pendingReplyCount = Math.max(0, this.pendingReplyCount - 1);
     });
   }
@@ -866,9 +1134,9 @@ export class WeChatBridge {
    * 且只给予短去重窗口（仅覆盖服务端同窗重投）。
    */
   private buildInboundMessageKey(message: WeChatMessage, from: string, text: string): { key: string; wireId: string | null } {
-    const wireId = (message.msg_id ?? message.message_id ?? message.client_id ?? "").trim();
+    const wireId = normalizeProtocolString(message.msg_id ?? message.message_id ?? message.client_id);
     if (wireId) return { key: `wechat:${from}:${wireId}`, wireId };
-    const contextToken = message.context_token ?? "";
+    const contextToken = normalizeProtocolString(message.context_token);
     const timeBucket = contextToken ? "" : String(Math.floor(Date.now() / 30_000));
     const source = [from, contextToken, text, timeBucket].join("\u0000");
     return {
@@ -900,23 +1168,64 @@ export class WeChatBridge {
     messageId: string,
     messageEpoch: number,
     messageSession: WeChatSession,
+    activeAgent: AgentConfig,
+    realtimeChatTurn: boolean,
   ): Promise<void> {
     const runtimeSettings = this.getRuntimeSettings();
-    const activeAgent = activeAgentConfig(runtimeSettings);
     const provider = activeAgent.provider;
-    const formatReply = (value: string): string => prefixWorkspaceReply(value, activeAgent, this.config.agentWorkspace);
+    const formatReply = (value: string): string => realtimeChatTurn ? value : prefixWorkspaceReply(value, activeAgent, this.config.agentWorkspace);
     const sessionStale = (): boolean =>
       messageEpoch !== this.sessionEpoch || this.session !== messageSession;
     /** 串行发送一次并返回是否真正发出；会话代际已变则丢弃（false）。 */
     const deliver = (task: () => Promise<unknown>): Promise<boolean> =>
       this.enqueueSend(async () => {
-        if (sessionStale()) return false;
+        if (sessionStale()) {
+          this.recordDelivery("reply", "skipped", false, from, "微信会话已切换或断开", "target");
+          return false;
+        }
         await task();
         return true;
+      });
+    const deliverText = (textToSend: string): Promise<boolean> =>
+      this.enqueueSend(async () => {
+        if (sessionStale()) {
+          this.recordDelivery("media", "skipped", false, from, "微信会话已切换或断开", "target");
+          return false;
+        }
+        const result = await this.sendTextWithContextRecovery(
+          messageSession,
+          from,
+          textToSend,
+          contextToken,
+          messageEpoch,
+          false,
+          "reply",
+        );
+        if (!result.ok) this.reportContextSendFailure(result, "回复发送失败：");
+        return result.ok;
+      });
+    const deliverImage = (
+      source: string,
+      caption: string | undefined,
+    ): Promise<boolean> =>
+      this.enqueueSend(async () => {
+        if (sessionStale()) return false;
+        const result = await this.sendImageWithContextRecovery(
+          messageSession,
+          from,
+          source,
+          contextToken,
+          caption,
+          messageEpoch,
+          "media",
+        );
+        if (!result.ok) this.reportContextSendFailure(result, "图片发送失败：");
+        return result.ok;
       });
     const dropReport = (): void => {
       this.emitAgentStatus("failed", "微信会话已切换或断开，回复未发送", from, messageId);
     };
+    let replyAttempted = false;
     try {
       if (isDesktopScreenshotRequest(incomingText) && runtimeSettings.agentPermissionPolicy === "allow-tools") {
         this.emitAgentStatus("tool", "正在截取当前桌面……", from, messageId);
@@ -928,8 +1237,7 @@ export class WeChatBridge {
         try {
           this.emitAgentStatus("sending", "桌面截图已生成，正在发送到微信……", from, messageId);
           const screenshotCaption = formatReply("这是当前桌面截图～");
-          const delivered = await deliver(() =>
-            sendImageMessage(this.config, messageSession, from, screenshotPath, contextToken, screenshotCaption));
+          const delivered = await deliverImage(screenshotPath, screenshotCaption);
           if (!delivered) {
             dropReport();
             return;
@@ -937,20 +1245,29 @@ export class WeChatBridge {
           this.recordAssistantMessage(from, `${screenshotCaption}\n[图片]`, provider);
           this.emitAgentStatus("completed", "桌面截图已发送", from, messageId);
           this.emit({ type: "reply", to: from, text: screenshotCaption });
-          runtimeSettings.observeMemory?.(from, incomingText, screenshotCaption, activeAgent, messageId);
         } finally {
           await rm(screenshotPath, { force: true }).catch(() => {});
         }
         return;
       }
 
-      const reply = await generateReply(
+      const memoryEventKey = this.recordUserMessage(from, incomingText, messageId, activeAgent.id);
+      const computerUseContext: ComputerUseTurnContext = {
+        origin: {
+          platform: "wechat", accountId: this.accountIdentity || runtimeSettings.wechatTokenFile || "active-account",
+          channelId: "wechat:active", conversationId: from, conversationType: "direct", senderId: from,
+          agentId: activeAgent.id, sessionGeneration: messageEpoch,
+        },
+        sendPrompt: deliverText,
+      };
+      const biliReply = realtimeChatTurn ? await runtimeSettings.replyToBilibiliRequest?.(incomingText) ?? null : null;
+      const reply = biliReply ?? await generateReply(
         this.config,
         incomingText,
         provider,
-        conversationContext,
+        realtimeChatTurn ? [conversationContext, REALTIME_CHAT_INSTRUCTION].filter(Boolean).join("\n\n") : conversationContext,
         runtimeSettings.codexSandboxMode,
-        (status, detail) => this.emitAgentStatus(status, detail, from, messageId),
+        realtimeChatTurn ? undefined : (status, detail) => this.emitAgentStatus(status, detail, from, messageId),
         this.agentContextKey(from),
         activeAgent,
         runtimeSettings.agentPermissionPolicy,
@@ -958,18 +1275,21 @@ export class WeChatBridge {
         runtimeSettings.petName,
         runtimeSettings.userName,
         runtimeSettings.zeroToken,
+        false,
+        realtimeChatTurn ? undefined : computerUseContext,
       );
-      const mediaDirective = extractMediaDirective(reply);
-      const displayText = formatReply((mediaDirective?.text ?? reply).trim());
+      const parsedMediaDirective = extractMediaDirective(reply);
+      const mediaDirective = realtimeChatTurn ? null : parsedMediaDirective;
+      const displayText = formatReply((parsedMediaDirective?.text ?? reply).trim());
       if (!displayText && !mediaDirective) throw new Error("Agent 没有返回可发送的文本或媒体");
-      this.emitAgentStatus("sending", "回复已生成，正在发送到微信…", from, messageId);
+      if (!realtimeChatTurn) this.emitAgentStatus("sending", "回复已生成，正在发送到微信…", from, messageId);
       let textDelivered = true;
       if (displayText) {
-        textDelivered = await deliver(() =>
-          sendTextMessage(this.config, messageSession, from, displayText, contextToken));
+        replyAttempted = true;
+        textDelivered = await deliverText(displayText);
       }
       if (!textDelivered) {
-        dropReport();
+        if (!realtimeChatTurn) dropReport();
         return;
       }
       if (mediaDirective) {
@@ -985,20 +1305,39 @@ export class WeChatBridge {
         if (!mediaResult.ok) throw new Error(mediaResult.detail);
       }
       const historyText = displayText || (mediaDirective?.kind === "file" ? "文件已发送" : "图片已发送");
-      this.recordAssistantMessage(from, historyText, provider);
-      this.emitAgentStatus("completed", "回复已发送", from, messageId);
+      this.recordAssistantMessage(from, historyText, provider, "agent", "reply", memoryEventKey, activeAgent.id);
+      if (!realtimeChatTurn) this.emitAgentStatus("completed", "回复已发送", from, messageId);
       this.emit({ type: "reply", to: from, text: historyText });
       runtimeSettings.observeMemory?.(from, incomingText, historyText, activeAgent, messageId);
       return;
     } catch (err) {
-      const errorText = formatReply(`回复失败（${agentDisplayName(provider)}）：${(err as Error).message}`);
-      this.emitAgentStatus("failed", errorText, from, messageId);
-      this.emit({ type: "error", message: errorText, category: "agent" });
-      this.recordAssistantMessage(from, errorText, provider, "fallback");
-      runtimeSettings.observeMemory?.(from, incomingText, errorText, activeAgent, messageId);
+      if (realtimeChatTurn && replyAttempted) return;
+      const errorText = realtimeChatTurn ? agentFailureFeedback(err)
+        : formatReply(`回复失败（${agentDisplayName(provider)}）：${agentFailureFeedback(err)}`);
+      if (!realtimeChatTurn) {
+        this.emitAgentStatus("failed", errorText, from, messageId);
+        this.emit({ type: "error", message: errorText, category: "agent" });
+      }
       await this.enqueueSend<void>(async () => {
-        if (sessionStale()) return;
-        await sendTextMessage(this.config, messageSession, from, errorText, contextToken).catch(() => {});
+        if (sessionStale()) {
+          this.recordDelivery("reply", "skipped", false, from, "微信会话已切换或断开", "target");
+          return;
+        }
+        const result = await this.sendTextWithContextRecovery(
+          messageSession,
+          from,
+          errorText,
+          contextToken,
+          messageEpoch,
+          false,
+          "reply",
+        );
+        if (!result.ok) {
+          this.reportContextSendFailure(result, "回复失败通知发送失败：");
+          return;
+        }
+        this.recordAssistantMessage(from, errorText, provider, "fallback", "error");
+        if (realtimeChatTurn) this.emit({ type: "reply", to: from, text: errorText });
       });
     }
   }
@@ -1023,23 +1362,39 @@ export class WeChatBridge {
     });
     try {
       const delivered = await this.enqueueSend(async () => {
-        if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) return false;
-        await sendTextMessage(this.config, messageSession, from, text.slice(0, 1800), contextToken);
-        return true;
+        if (messageEpoch !== this.sessionEpoch || this.session !== messageSession) {
+          this.recordDelivery("task-notification", "skipped", false, from, "微信会话已切换或断开", "target");
+          return false;
+        }
+        const result = await this.sendTextWithContextRecovery(
+          messageSession,
+          from,
+          text.slice(0, 1800),
+          contextToken,
+          messageEpoch,
+          false,
+          "task-notification",
+        );
+        if (!result.ok) this.reportContextSendFailure(result, "委派结果通知发送失败：");
+        return result.ok;
       });
       if (!delivered) {
-        console.warn("[WeChatBridge] delegation completion dropped: WeChat session changed before delivery");
+        console.warn("[WeChatBridge] delegation completion dropped: WeChat session changed or delivery failed");
+        this.emit({ type: "task-notification", to: from, text: text.slice(0, 1800), delivered: false });
         return;
       }
-      this.recordAssistantMessage(from, text.slice(0, 1800), activeAgentConfig(settings).provider);
-      this.emit({ type: "reply", to: from, text: text.slice(0, 1800) });
+      this.recordAssistantMessage(from, text.slice(0, 1800), activeAgentConfig(settings).provider, "agent", "task-notification");
+      this.emit({ type: "task-notification", to: from, text: text.slice(0, 1800), delivered: true });
     } catch (error) {
       this.emit({ type: "error", message: `委派结果发送失败：${(error as Error).message}`, category: "delivery" });
     }
   }
 
   private emitAgentStatus(status: AgentStatus, detail: string, from: string, messageId: string): void {
-    this.emit({ type: "agent-status", status, detail, from, messageId });
+    const key = `${from}\u0000${messageId}`;
+    const botOrigin = this.botOriginsByMessage.get(key);
+    this.emit({ type: "agent-status", status, detail, from, messageId, ...(botOrigin ? { botOrigin } : {}) });
+    if (status === "completed" || status === "failed") this.botOriginsByMessage.delete(key);
   }
 
   private stopExternalDaemon(): void {
@@ -1074,7 +1429,7 @@ export class WeChatBridge {
     const runtimeSettings = this.getRuntimeSettings();
     if (isLiveStateQuery(incomingText)) return "";
     return [
-      runtimeSettings.saveChatHistory ? this.history.contextFor(userId, runtimeSettings.petName, runtimeSettings.userName) : "",
+      runtimeSettings.saveChatHistory ? this.history.contextFor(this.historyKey(userId), runtimeSettings.petName, runtimeSettings.userName) : "",
       runtimeSettings.memoryContextFor?.(userId, incomingText) ?? "",
     ].filter(Boolean).join("\n\n");
   }
@@ -1084,18 +1439,46 @@ export class WeChatBridge {
     return `bot:wechat:${accountKey}:${userId}`;
   }
 
-  private recordUserMessage(userId: string, text: string): void {
-    if (!this.getRuntimeSettings().saveChatHistory) return;
-    this.history.append(userId, { role: "user", text });
+  private historyKey(userId: string): string {
+    const account = this.accountIdentity || this.config.tokenFile || "active-account";
+    const key = `wechat:${stableHistoryDigest(account)}:${stableHistoryDigest(userId)}`;
+    this.history.migrateKey(userId, key);
+    return key;
   }
 
-  private recordAssistantMessage(userId: string, text: string, provider = this.getRuntimeSettings().agentProvider, source: "agent" | "fallback" = "agent"): void {
+  private recordUserMessage(userId: string, text: string, messageId: string, agentId?: string): string | undefined {
+    if (!this.getRuntimeSettings().saveChatHistory) return undefined;
+    const settings = this.getRuntimeSettings();
+    const memory = settings.memoryMetadataFor?.(userId, messageId, agentId);
+    this.history.append(this.historyKey(userId), {
+      role: "user", text, eventType: "reply",
+      memoryEventKey: memory?.eventKey,
+      memoryOwnerKey: memory?.ownerKey,
+      memorySource: memory?.source,
+      memoryAgentId: memory?.agentId,
+    });
+    return memory?.eventKey;
+  }
+
+  private recordAssistantMessage(userId: string, text: string, provider = this.getRuntimeSettings().agentProvider, source: "agent" | "fallback" = "agent", eventType: ChatHistoryEventType = "reply", memoryEventKey?: string, memoryAgentId?: string): void {
     if (!this.getRuntimeSettings().saveChatHistory) return;
-    this.history.append(userId, { role: "assistant", text, provider, source });
+    const settings = this.getRuntimeSettings();
+    const owner = settings.memoryMetadataFor?.(userId, "");
+    this.history.append(this.historyKey(userId), {
+      role: "assistant", text, provider, source, eventType,
+      memoryEventKey,
+      memoryOwnerKey: memoryEventKey ? owner?.ownerKey : undefined,
+      memorySource: memoryEventKey ? "wechat" : undefined,
+      memoryAgentId: memoryEventKey ? memoryAgentId : undefined,
+    });
   }
 
   clearChatHistory(): void {
     this.history.clear();
+  }
+
+  reloadChatHistory(): void {
+    if (this.getRuntimeSettings().saveChatHistory) this.history.reloadExisting();
   }
 
   getChatHistorySummary(): ChatHistorySummary {
@@ -1104,6 +1487,20 @@ export class WeChatBridge {
 
   listRecentChatMessages(limit = 200): RecentChatMessage[] {
     return this.history.recentMessages(limit);
+  }
+
+  listRecentMemoryCandidates(limit = 200): RecentChatMessage[] {
+    return this.history.recentMemoryCandidates(limit);
+  }
+
+  listMemoryConversationIds(): string[] {
+    if (!this.getRuntimeSettings().saveChatHistory) return [];
+    return this.history.memoryConversationIds();
+  }
+
+  memoryHistoryPage(conversationId: string, cursor?: ChatHistoryScanCursor | null, limit = 32): MemoryChatHistoryPage {
+    if (!this.getRuntimeSettings().saveChatHistory) return { candidates: [], cursor: null, hasMore: false };
+    return this.history.memoryPage(conversationId, cursor, limit);
   }
 
   isCredentialStoreAvailable(): boolean {
@@ -1115,10 +1512,10 @@ export class WeChatBridge {
     this.emitConnectionIfChanged();
   }
 
-  private emitConnectionIfChanged(force = false): void {
+  private emitConnectionIfChanged(): void {
     const status = this.status;
     const key = JSON.stringify(status);
-    if (!force && this.lastConnectionKey === key) return;
+    if (this.lastConnectionKey === key) return;
     this.lastConnectionKey = key;
     this.emit({ type: "connection", ...status });
   }
@@ -1157,6 +1554,7 @@ export async function startWeChatBridge(
       codexSandboxMode: "read-only",
       screenCaptureDisplayId: "",
       zeroToken: defaultZeroTokenSettings(),
+      realtimeChatEnabled: false,
   }),
   historyFile = join(homedir(), ".cc-weixin", "penguin-chat-history.json"),
   credentialsFile = join(homedir(), ".cc-weixin", "penguin-credentials.json"),

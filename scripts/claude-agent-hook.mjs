@@ -1,8 +1,6 @@
 #!/usr/bin/env node
-// Claude Code Hooks 适配器。Claude hook JSON 从 stdin 传入。
-// 建议接入 UserPromptSubmit、Notification、Stop、StopFailure、TaskCompleted。
-// 不转发 message、transcript_path 或任何聊天正文。
-
+// Claude Code Hook adapter. Configure UserPromptSubmit, Notification, Stop, StopFailure, SubagentStart and SubagentStop.
+// TaskCompleted is a task-board event and is intentionally ignored. No transcript or message body is forwarded.
 import {
   agentIdentity,
   envValue,
@@ -11,12 +9,17 @@ import {
   stableEventId,
   surfaceFromEnv,
 } from "./agent-event-adapter-utils.mjs";
+import { createHash } from "node:crypto";
 
 const input = readJsonInput();
 const hookName = typeof input.hook_event_name === "string" ? input.hook_event_name : "";
 const sessionId = typeof input.session_id === "string" ? input.session_id : "";
-const cwd = typeof input.cwd === "string" ? input.cwd : undefined;
 const notificationType = typeof input.notification_type === "string" ? input.notification_type : "";
+const agentId = typeof input.agent_id === "string" ? input.agent_id : "";
+
+// TaskCompleted describes Claude's task-board item, not the main session turn.
+// It must never be translated into an Agent session terminal completion.
+if (hookName === "TaskCompleted") process.exit(0);
 
 const lifecycleByHook = {
   SessionStart: "starting",
@@ -25,7 +28,8 @@ const lifecycleByHook = {
   PostToolUse: "running",
   Stop: "completed",
   StopFailure: "failed",
-  TaskCompleted: "completed",
+  SubagentStart: "running",
+  SubagentStop: "completed",
   SessionEnd: "stopped",
 };
 let lifecycle = lifecycleByHook[hookName];
@@ -35,6 +39,11 @@ if (hookName === "Notification") {
 if (!lifecycle) process.exit(0);
 
 const identity = agentIdentity("claude", "Claude Code");
+const isSubagent = hookName === "SubagentStart" || hookName === "SubagentStop";
+if (isSubagent && (!sessionId || !agentId)) process.exit(0);
+const subagentIdentity = isSubagent
+  ? createHash("sha256").update(`${sessionId}\u001f${agentId}`).digest("hex").slice(0, 32)
+  : "";
 const detail = lifecycle === "completed"
   ? envValue("PENGUIN_CLAUDE_COMPLETION_DETAIL", "Claude Code 任务已完成")
   : lifecycle === "failed"
@@ -49,11 +58,16 @@ sendToPet("claude-hook", {
   source: "claude-hook",
   surface: surfaceFromEnv(),
   lifecycle,
-  eventId: stableEventId("claude-hook", hookName, sessionId, notificationType, cwd, lifecycle === "completed" ? Date.now() : ""),
+  eventId: stableEventId("claude-hook", hookName, sessionId, notificationType, subagentIdentity, lifecycle === "completed" ? Date.now() : ""),
   sessionId: sessionId || undefined,
+  ...(isSubagent ? {
+    isSubagent: true,
+    parentThreadId: sessionId || undefined,
+    taskId: subagentIdentity,
+    requestId: subagentIdentity,
+  } : { isSubagent: false }),
   agentId: identity.agentId,
   displayName: identity.displayName,
   detail,
-  cwd,
   occurredAt: new Date().toISOString(),
 });

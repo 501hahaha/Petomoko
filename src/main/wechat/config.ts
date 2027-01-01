@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 
 /**
  * 微信接入配置。
@@ -40,10 +40,8 @@ function env(name: string, fallback: string): string {
   return value !== undefined && value !== "" ? value : fallback;
 }
 
-function defaultAgentWorkspace(): string {
-  const candidates = [process.cwd(), resolve(dirname(__dirname), "../..")];
-  const projectRoot = candidates.find((candidate) => existsSync(join(candidate, "package.json")));
-  return projectRoot ?? process.cwd();
+export function defaultComputerWorkingDirectory(): string {
+  return homedir();
 }
 
 export function loadConfig(tokenFileOverride = "", enabledOverride?: boolean): WeChatConfig {
@@ -51,7 +49,9 @@ export function loadConfig(tokenFileOverride = "", enabledOverride?: boolean): W
   const tokenFile = tokenFileOverride.trim() || env("PENGUIN_WECHAT_TOKEN_FILE", join(home, ".cc-weixin", "token.json"));
   const daemonLog = env("PENGUIN_WECHAT_DAEMON_LOG", join(home, ".wechat-daemon.log"));
   const daemonPidFile = env("PENGUIN_WECHAT_DAEMON_PID_FILE", join(home, ".wechat-daemon.pid"));
-  const agentWorkspace = env("PENGUIN_WECHAT_AGENT_WORKSPACE", defaultAgentWorkspace());
+  // Do not infer the development repository from process.cwd(). A desktop pet
+  // manages the user's computer by default; a workspace is opt-in.
+  const agentWorkspace = env("PENGUIN_WECHAT_AGENT_WORKSPACE", "");
   const explicitEnabled = process.env.PENGUIN_WECHAT_ENABLED;
   const environmentDisabled = explicitEnabled === "0";
 

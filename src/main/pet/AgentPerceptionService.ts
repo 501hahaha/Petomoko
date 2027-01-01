@@ -3,6 +3,7 @@ import type { AgentControllerStatus, AgentConfig } from "../../agents/types";
 import { probeAgentRuntime } from "../agents/processProbe";
 import type { PetSettings } from "../../settings/types";
 import type { WeChatEvent } from "../wechat/events";
+import { shouldSuperviseBotAgent } from "./perceptionTypes";
 import type {
   PetPerceptionAgentSummary,
   PetPerceptionAggregateStatus,
@@ -154,7 +155,11 @@ export class AgentPerceptionService {
   handleChannelEvent(event: PetPerceptionChannelEvent): void {
     const settings = this.settings.petPerception;
     if (!settings.enabled) return;
+    // Background task delivery has its own event contract. It must never be
+    // interpreted as a conversational reply or surface a reply-failure bubble.
+    if (event.type === "task-notification") return;
     if (event.type === "agent-status") {
+      if (!shouldSuperviseBotAgent(this.settings, event.botOrigin)) return;
       // 任务计数属于聚合摘要，与任务事件反馈开关相互独立，保证“正在处理 N 个任务”始终可信。
       this.updateTaskState(this.channelTaskKey(event), event.status);
       if (!settings.taskActivity) return;
@@ -196,6 +201,26 @@ export class AgentPerceptionService {
       return;
     }
     if (event.type === "reply") {
+      if (event.eventType === "status") {
+        this.publishEvent({
+          source: "bot-channel",
+          phase: event.delivered ? "received" : "error",
+          platform: event.platform,
+          detail: event.delivered ? `${channelLabel(event.platform)}任务状态已发送` : `${channelLabel(event.platform)}任务状态未送达`,
+          transient: true,
+        });
+        return;
+      }
+      if (event.eventType === "ack") {
+        this.publishEvent({
+          source: "bot-channel",
+          phase: event.delivered ? "received" : "error",
+          platform: event.platform,
+          detail: event.delivered ? `${channelLabel(event.platform)}已收到消息` : `${channelLabel(event.platform)}即时回执未送达`,
+          transient: true,
+        });
+        return;
+      }
       this.publishEvent({
         source: "bot-channel",
         phase: event.delivered ? "success" : "error",
@@ -205,20 +230,21 @@ export class AgentPerceptionService {
       });
       return;
     }
-    if (event.type === "error" && event.platform === "wechat" && event.category) {
+    if (event.type === "error" && event.category) {
+      const label = channelLabel(event.platform);
       if (event.category === "target") {
-        this.publishEvent({ source: "bot-channel", phase: "waiting", platform: "wechat", detail: "微信等待会话目标", transient: true });
+        this.publishEvent({ source: "bot-channel", phase: "waiting", platform: event.platform, detail: `${label}等待会话目标`, transient: true });
         return;
       }
       if (event.category === "delivery") {
-        this.publishEvent({ source: "bot-channel", phase: "error", platform: "wechat", detail: "微信消息发送失败", transient: true });
+        this.publishEvent({ source: "bot-channel", phase: "error", platform: event.platform, detail: `${label}消息发送失败`, transient: true });
         return;
       }
       if (event.category === "agent") {
-        this.publishEvent({ source: "bot-channel", phase: "error", platform: "wechat", detail: "微信 Agent 处理失败", transient: true });
+        this.publishEvent({ source: "bot-channel", phase: "error", platform: event.platform, detail: `${label} Agent 处理失败`, transient: true });
         return;
       }
-      this.publishEvent({ source: "bot-channel", phase: "error", platform: "wechat", detail: "微信通道连接异常", transient: true });
+      this.publishEvent({ source: "bot-channel", phase: "error", platform: event.platform, detail: `${label}通道连接异常`, transient: true });
       return;
     }
     this.publishEvent({
@@ -266,12 +292,14 @@ export class AgentPerceptionService {
       return;
     }
     if (event.type === "thinking") {
+      if (!this.settings.petPerception.superviseBotAgents) return;
       this.updateTaskState(WECHAT_TASK_FALLBACK_KEY, "thinking");
       if (!this.settings.petPerception.taskActivity) return;
       this.publishEvent({ source: "agent-task", phase: "working", detail: "Agent 正在处理", transient: true });
       return;
     }
     if (event.type === "agent-status") {
+      if (!shouldSuperviseBotAgent(this.settings, event.botOrigin)) return;
       this.updateTaskState(WECHAT_TASK_FALLBACK_KEY, event.status);
       if (!this.settings.petPerception.taskActivity) return;
       this.publishEvent({ source: "agent-task", phase: mapAgentStatus(event.status), detail: "Agent 任务状态已更新", transient: true });
@@ -549,7 +577,8 @@ export class AgentPerceptionService {
   private async pollRuntime(): Promise<void> {
     if (this.pollInFlight || !this.running || !this.settings.petPerception.enabled) return;
     this.pollInFlight = true;
-    const settings = this.options.getSettings();
+    // setSettings replaces this snapshot. Main's getter returns a fresh copy on every read.
+    const settings = this.settings;
     try {
       const [controller, runtime] = await Promise.all([
         this.options.getControllerStatus(),

@@ -29,7 +29,9 @@ status indicator retain multiple simultaneous tasks and show counts for active,
 waiting-for-input, completed, and abnormal states. Completion events from the
 same snapshot are queued so no task completion is silently overwritten or
 skipped; the initial snapshot is only a baseline and does not replay old
-completion notices.
+completion notices or promote an unclosed historical `running` record to a
+current active task. A later record appended after that baseline is required
+before the task becomes active again.
 
 The watcher ignores prompts, assistant messages, tool output, cwd, and other
 transcript content. It starts with the Electron main process, stops during
@@ -61,8 +63,15 @@ QQ also consumes the same task snapshot through two bounded paths:
   task reaches a terminal state. Process-only observations never start a remote
   brief.
 - The persisted latest bot target is restored into the progress scheduler at
-  startup, so an already-running Codex Desktop task can continue reporting
-  after the pet restarts without requiring a new QQ message first.
+  startup. A task that emits a new lifecycle record after restart can continue
+  reporting without requiring a new QQ message; an unclosed historical
+  `running` record is not treated as proof that work is still active.
+
+The watcher also accepts the bridge's explicit terminal aliases (`canceled`,
+`aborted`, `timeout`, and `terminated`). Terminal execution identities are
+kept as bounded in-memory tombstones so delayed progress cannot reopen an old
+execution after its visible terminal row expires. A follow-up that reuses a
+`taskId` must carry a new `requestId` and is treated as a new execution.
 
 The notification outlet is configurable in the Bot Center. It defaults to QQ,
 and can be switched to a configured WeChat, Feishu, or DingTalk bot. Each

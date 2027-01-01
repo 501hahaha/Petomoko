@@ -26,7 +26,7 @@ notify = ["<NODE_EXECUTABLE>", "<PROJECT_DIR>/scripts/codex-notify-multiplexer.m
 node <PROJECT_DIR>/scripts/claude-agent-hook.mjs
 ```
 
-建议覆盖 `UserPromptSubmit`、`Notification`、`Stop`、`StopFailure`、`TaskCompleted`。适配器从 stdin 读取 hook JSON，把它转换为运行、等待输入、完成或失败事件。
+Configure `UserPromptSubmit`, `Notification`, `Stop`, `StopFailure`, `SubagentStart`, and `SubagentStop`. `TaskCompleted` is intentionally ignored because it is a task-board item, not a session terminal event. The hook pairs child start/stop with a hashed session/agent identity and forwards no message body or transcript path.
 
 ## 宿主标识
 

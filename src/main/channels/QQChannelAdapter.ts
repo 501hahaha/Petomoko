@@ -18,6 +18,49 @@ import { inferOutboundMediaFileName, normalizeOutboundMediaSource } from "../med
 
 const READY_TIMEOUT_MS = 30_000;
 const MAX_REPLY_TARGET_CACHE_ENTRIES = 512;
+export const MAX_QUOTED_TEXT_LENGTH = 1200;
+
+export interface QQInboundNormalization {
+  text: string;
+  quotedText?: string;
+  hasQuote: boolean;
+  shouldEmit: boolean;
+}
+
+type QQInboundQuoteFields = Pick<QQBotInboundMessage, "content" | "refMsgIdx" | "msgType" | "msgElements">;
+
+function isValidReplyTarget(value: unknown): value is ReplyTarget {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { scope?: unknown; targetId?: unknown; msgId?: unknown };
+  return (candidate.scope === "c2c" || candidate.scope === "group")
+    && typeof candidate.targetId === "string"
+    && candidate.targetId.trim().length > 0
+    && (candidate.msgId === undefined || typeof candidate.msgId === "string");
+}
+
+function cleanBoundedText(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength)
+    .trim();
+}
+
+/** Normalize only the safe text DTO needed by the main-process QQ route. */
+export function normalizeQQInboundMessage(message: QQInboundQuoteFields): QQInboundNormalization {
+  const text = typeof message.content === "string" ? message.content.trim() : "";
+  const hasRefMsgIdx = typeof message.refMsgIdx === "string" && message.refMsgIdx.trim().length > 0;
+  const hasQuote = hasRefMsgIdx || message.msgType === 103;
+  const quotedText = hasQuote ? cleanBoundedText(message.msgElements?.[0]?.content, MAX_QUOTED_TEXT_LENGTH) : "";
+  return {
+    text,
+    ...(quotedText ? { quotedText } : {}),
+    hasQuote,
+    shouldEmit: Boolean(text || quotedText),
+  };
+}
 
 /**
  * QQ Bot 的 API/网关会把一次请求超时通过 error 回调抛出来，但 WebSocket
@@ -108,23 +151,38 @@ export class QQChannelAdapter implements BotChannelAdapter {
   }
 
   async send(message: OutboundMessage): Promise<boolean> {
+    const result = await this.sendDetailed(message);
+    return result.ok;
+  }
+
+  async sendDetailed(message: OutboundMessage): Promise<ChannelSendResult> {
     const bot = this.bot;
     const text = message.text.trim();
-    if (!bot || this.state !== "connected" || !message.conversationId) return false;
+    if (!text) {
+      return { ok: false, detail: "QQ 消息为空，未发送", retryable: false, errorCategory: "delivery" };
+    }
+    if (!bot || this.state !== "connected") {
+      return { ok: false, detail: "QQ 机器人尚未连接", retryable: true, errorCategory: "connection" };
+    }
+    if (!message.conversationId) {
+      return { ok: false, detail: "QQ 缺少目标会话，未发送", retryable: false, errorCategory: "target" };
+    }
 
     const target = this.resolveReplyTarget(message);
-    if (!target) return false;
+    if (!target) {
+      return { ok: false, detail: "QQ 未找到可回复的会话目标，请先收到一条新消息", retryable: false, errorCategory: "target" };
+    }
 
     try {
-      if (!text) return false;
       await bot.sendText(target, text);
       this.markDeliverySuccess();
-      return true;
+      return { ok: true, detail: "QQ 消息已发送" };
     } catch (error) {
       // BotChannelManager 会负责重试；不要在单次重试失败时先把桌宠
       // 切到 QQ 异常，避免后续实际发送成功时仍残留错误提示。
-      console.warn(`[QQ ${this.config.appId}] message delivery attempt failed: ${this.safeError(error)}`);
-      return false;
+      const detail = this.safeError(error);
+      console.warn(`[QQ ${this.config.appId}] message delivery attempt failed: ${detail}`);
+      return { ok: false, detail, retryable: true, errorCategory: "delivery" };
     }
   }
 
@@ -260,14 +318,26 @@ export class QQChannelAdapter implements BotChannelAdapter {
 
   private emitMessage(generation: number, bot: QQBotClient, message: QQBotInboundMessage): void {
     if (!this.isCurrent(generation, bot) || message.senderIsBot) return;
-    const text = message.content.trim();
-    if (!text || !message.senderId || !message.messageId) return;
+    const normalized = normalizeQQInboundMessage(message);
+    const shortMessageId = String(message.messageId ?? "")
+      .replace(/[^a-zA-Z0-9:_-]/g, "")
+      .slice(0, 48) || "unknown";
+    console.info(
+      `[QQ inbound] type=${message.msgType ?? "unknown"} bodyLen=${normalized.text.length} `
+      + `quoteLen=${normalized.quotedText?.length ?? 0} hasQuote=${normalized.hasQuote} id=${shortMessageId}`,
+    );
+    if (!normalized.shouldEmit || !message.senderId || !message.messageId) return;
+    const replyTarget = (message as unknown as { replyTarget?: unknown }).replyTarget;
+    if (!isValidReplyTarget(replyTarget)) {
+      console.warn(`[QQ inbound] dropped message with invalid reply target id=${shortMessageId}`);
+      return;
+    }
     this.markDeliverySuccess();
 
-    const conversationType = message.replyTarget.scope === "c2c" ? "direct" : "group";
-    const conversationId = `${message.replyTarget.scope}:${message.replyTarget.targetId}`;
+    const conversationType = replyTarget.scope === "c2c" ? "direct" : "group";
+    const conversationId = `${replyTarget.scope}:${replyTarget.targetId}`;
     const normalizedMessageId = `${this.channelId}:${message.messageId}`;
-    this.rememberReplyTarget(normalizedMessageId, conversationId, message.replyTarget);
+    this.rememberReplyTarget(normalizedMessageId, conversationId, replyTarget);
 
     const parsedTimestamp = Date.parse(message.timestamp);
     this.emit({
@@ -281,9 +351,9 @@ export class QQChannelAdapter implements BotChannelAdapter {
         senderId: message.senderId,
         senderName: message.senderName,
         conversationType,
-        text,
+        text: normalized.text,
+        ...(normalized.quotedText ? { quotedText: normalized.quotedText } : {}),
         timestamp: Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now(),
-        raw: message.raw,
       },
     });
   }
@@ -392,7 +462,7 @@ export class QQChannelAdapter implements BotChannelAdapter {
   }
 
   private statusDetail(): string {
-    if (this.state === "connected") return `已连接 · AppID ${this.config.appId}`;
+    if (this.state === "connected") return "已连接";
     if (this.state === "connecting") return "正在连接 QQ 网关…";
     if (this.state === "reconnecting") return "连接中断，正在自动重连…";
     if (this.state === "failed") return this.lastError ? `连接失败：${this.lastError}` : "连接失败";

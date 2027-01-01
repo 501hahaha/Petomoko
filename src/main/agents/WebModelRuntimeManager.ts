@@ -391,7 +391,7 @@ export class WebModelRuntimeManager {
 
   async healthCheck(config?: ZeroTokenSettings): Promise<boolean> {
     const parsed = config ? parseConfiguredUrl(config) : this.state.baseUrl
-      ? parseConfiguredUrl({ enabled: true, provider: "chatgpt-web", baseUrl: this.state.baseUrl, runtimePath: "", model: "", timeout: 120_000, autoStart: true })
+      ? parseConfiguredUrl({ enabled: true, mode: "chat-only", provider: "chatgpt-web", baseUrl: this.state.baseUrl, runtimePath: "", model: "", timeout: 120_000, autoStart: true })
       : null;
     if (!parsed) return false;
     return this.requestHealth(parsed.origin, Math.min(config?.timeout ?? 5_000, 5_000));

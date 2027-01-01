@@ -102,11 +102,33 @@ export function formatCodexDesktopTaskStatus(snapshot: AgentTaskSnapshot, now = 
 }
 
 /** 仅在明确询问任务/进度/状态时走本地事实快照，普通聊天仍交给 Agent。 */
+export function isCodexDesktopTaskDispatchRequest(text: string): boolean {
+  const normalized = text.trim();
+  if (!normalized) return false;
+  const mentionsCodex = /codex|gpt\s*桌面|桌面端|桌面版|工作区/i.test(normalized);
+  if (!mentionsCodex) return false;
+  return /(?:下达|派发|委派)(?:一个)?任务|(?:创建|新建|开始)\s*(?:一个)?任务|(?:让|请)\s*[^，。！？!?]{0,30}(?:执行|修复|处理|检查)/i.test(normalized);
+}
+
 export function isCodexDesktopTaskQuery(text: string): boolean {
   const normalized = text.trim();
   if (!normalized) return false;
+  if (isCodexDesktopTaskDispatchRequest(normalized)) return false;
+  // VS Code requests belong to the explicit workspace/Agent path. They must
+  // not be answered by the Codex Desktop task snapshot, which only describes
+  // the desktop surface and cannot inspect a VS Code workspace.
+  if (/vscode|vs\s*code|visual\s+studio\s+code|工作区|编辑器|终端/i.test(normalized)) return false;
   const mentionsCodex = /codex|桌面端|桌面版/i.test(normalized);
-  const hasTaskIntent = /实时|当前|现在|任务|进度|状态|在干嘛|做什么|工作|运行|执行|完成|有没有/i.test(normalized);
+  const hasTaskIntent = /实时|任务(?:状态|进度|完成)|进度|状态|在干嘛|干嘛|做什么|运行(?:情况|状态)|完成了吗|做完了吗|有没有(?:任务|进度|状态|完成|运行中的任务)|是否(?:完成|运行)/i.test(normalized);
   const compactTaskQuery = /(?:查|查询|看看|汇报|告诉我).{0,12}(?:任务|进度|状态)/i.test(normalized);
-  return (mentionsCodex && hasTaskIntent) || compactTaskQuery;
+  return mentionsCodex && (hasTaskIntent || compactTaskQuery);
+}
+
+/** The fast status answer is a QQ-only shortcut and never outranks explicit routing. */
+export function shouldUseCodexDesktopTaskStatus(
+  platform: "qq" | "wechat" | "feishu" | "dingtalk",
+  text: string,
+  hasExplicitDelegation: boolean,
+): boolean {
+  return platform === "qq" && !hasExplicitDelegation && isCodexDesktopTaskQuery(text);
 }

@@ -38,6 +38,9 @@ export interface MemoryObserverInput {
   ownerId?: string;
   taskId?: string;
   agentProvider?: AgentProvider;
+  source?: "qq" | "feishu" | "dingtalk" | "wechat";
+  conversationId?: string;
+  eventKey?: string;
 }
 
 export interface MemoryOperationStats {

@@ -1,4 +1,5 @@
-import { app, type ClearStorageDataOptions } from "electron";
+import type { ClearStorageDataOptions } from "electron";
+import { isPackagedApp } from "../appRuntime";
 import { BrowserManager } from "./BrowserManager";
 import { getZeroTokenProvider, type ZeroTokenProviderId } from "./types";
 
@@ -137,7 +138,7 @@ export class SessionManager {
         ? pageProbe.state === "logged_in" || (pageProbe.state === "unknown" && cookieLogin)
         : cookieLogin;
 
-    if (!app.isPackaged) {
+    if (!isPackagedApp) {
       console.info("[ZeroToken] Login Diagnose:");
       console.info(
         JSON.stringify(

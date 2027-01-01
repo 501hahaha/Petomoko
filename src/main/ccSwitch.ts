@@ -19,6 +19,26 @@ export interface CcSwitchRuntimeConfig {
   apiStyle: CcSwitchApiStyle;
 }
 
+export interface CcSwitchUsageContext {
+  app: CcSwitchAppType;
+  providerId: string;
+  apiSourceId: string;
+  providerType: string | null;
+  providerName: string | null;
+  model: string | null;
+  baseUrl: string | null;
+  apiKey: string | null;
+  accessToken: string | null;
+  userId: string | null;
+  usageEnabled: boolean;
+  usageScript: string | UnknownRecord | null;
+  usageTemplateType: string | null;
+  timeoutSeconds: number;
+  autoQueryIntervalMinutes: number | null;
+  proxyUrl: string | null;
+  proxyUrlInvalid: boolean;
+}
+
 function isRecord(value: unknown): value is UnknownRecord {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -79,10 +99,12 @@ function normalizeAppType(value: unknown): CcSwitchAppType {
   if (raw === "claude-desktop" || raw.includes("claude-desktop")) return "claude-desktop";
   if (raw === "claude" || raw === "claude-code" || raw.includes("claude")) return "claude-code";
   if (raw === "codex") return "codex";
+  if (raw === "dsh" || raw === "deepseek-harness") return "dsh";
   if (raw === "gemini") return "gemini";
   if (raw === "opencode" || raw === "open-code") return "opencode";
   if (raw === "openclaw" || raw === "open-claw") return "openclaw";
   if (raw === "hermes") return "hermes";
+  if (raw === "workbuddy" || raw === "work-buddy" || raw === "codebuddy" || raw === "code-buddy") return "workbuddy";
   return "unknown";
 }
 
@@ -90,10 +112,12 @@ function appLabel(app: CcSwitchAppType): string {
   if (app === "claude-code") return "Claude Code";
   if (app === "claude-desktop") return "Claude Desktop";
   if (app === "codex") return "Codex";
+  if (app === "dsh") return "DeepSeek Harness";
   if (app === "gemini") return "Gemini";
   if (app === "opencode") return "OpenCode";
   if (app === "openclaw") return "OpenClaw";
   if (app === "hermes") return "Hermes";
+  if (app === "workbuddy") return "CodeBuddy CLI";
   return "未知 Agent";
 }
 
@@ -101,10 +125,14 @@ function iconKey(value: unknown, app: CcSwitchAppType, label: string): string {
   const raw = stringValue(value)?.toLowerCase() ?? "";
   if (raw.includes("claude") || raw.includes("anthropic")) return "claude";
   if (raw.includes("codex") || raw.includes("openai")) return "codex";
+  // Provider artwork names a model vendor, not the Agent app, so only the
+  // Harness and CodeBuddy CLI app identities are matched here.
+  if (raw.includes("dsh")) return "dsh";
   if (raw.includes("gemini") || raw.includes("google")) return "gemini";
   if (raw.includes("hermes")) return "hermes";
   if (raw.includes("opencode")) return "opencode";
   if (raw.includes("openclaw")) return "openclaw";
+  if (raw.includes("workbuddy") || raw.includes("codebuddy")) return "workbuddy";
   if (app !== "unknown") return app;
   return label.trim().slice(0, 1).toLowerCase() || "custom";
 }
@@ -478,6 +506,221 @@ export function readCcSwitchRuntimeConfig(
   }
 }
 
+interface UsageContextCandidates {
+  model: string | null;
+  baseUrl: string | null;
+  apiKey: string | null;
+  accessToken: string | null;
+  userId: string | null;
+  usageEnabled: boolean | null;
+  usageScript: string | UnknownRecord | null;
+  usageTemplateType: string | null;
+  timeoutSeconds: number | null;
+  autoQueryIntervalMinutes: number | null;
+}
+
+function collectUsageContext(value: unknown, result: UsageContextCandidates, depth = 0): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (value.length <= 512 * 1024 && /^\s*[{"[]/.test(value)) {
+      const parsed = parseSettingsConfig(value);
+      if (parsed !== null) collectUsageContext(parsed, result, depth + 1);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectUsageContext(item, result, depth + 1));
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (normalizedKey === "usagescript" && (typeof child === "string" || isRecord(child))) {
+      result.usageScript ??= child as string | UnknownRecord;
+      if (isRecord(child) && typeof child.enabled === "boolean") result.usageEnabled = child.enabled;
+      collectUsageContext(child, result, depth + 1);
+      continue;
+    }
+    if (normalizedKey === "usageenabled" && typeof child === "boolean") {
+      result.usageEnabled = child;
+    }
+    if (normalizedKey === "usagetimeout" || normalizedKey === "timeoutseconds") {
+      const timeout = typeof child === "number" ? child : Number(child);
+      if (Number.isFinite(timeout)) result.timeoutSeconds = timeout;
+    }
+    if (normalizedKey === "templatetype" && !result.usageTemplateType) {
+      result.usageTemplateType = stringValue(child);
+    }
+    if (normalizedKey === "autoqueryinterval") {
+      const interval = typeof child === "number" ? child : Number(child);
+      if (Number.isFinite(interval)) result.autoQueryIntervalMinutes = interval;
+    }
+    if (!result.model && ["model", "modelname", "defaultmodel"].includes(normalizedKey)) result.model = stringValue(child);
+    if (!result.baseUrl && (["baseurl", "apibase", "apibaseurl", "endpoint", "endpointurl"].includes(normalizedKey) || normalizedKey.endsWith("baseurl"))) result.baseUrl = safeUrl(child);
+    if (!result.apiKey && isUsableSecret(child) && (normalizedKey === "apikey" || normalizedKey.endsWith("apikey"))) result.apiKey = child.trim();
+    if (!result.accessToken && isUsableSecret(child) && (normalizedKey === "accesstoken" || normalizedKey.endsWith("accesstoken") || normalizedKey === "oauthtoken" || normalizedKey === "usagetoken")) result.accessToken = child.trim();
+    if (!result.userId && typeof child === "string" && child.trim() && (["userid", "accountid", "useridentifier"].includes(normalizedKey) || normalizedKey.endsWith("userid"))) result.userId = child.trim().slice(0, 256);
+    collectUsageContext(child, result, depth + 1);
+  }
+}
+
+function readGlobalProxyUrl(database: DatabaseSync): unknown {
+  const columns = readTableColumns(database, "settings");
+  if (columns.has("global_proxy_url")) {
+    return readAllowlistedRows(database, "settings", ["global_proxy_url"])[0]?.global_proxy_url;
+  }
+  if (!columns.has("key") || !columns.has("value")) return undefined;
+  try {
+    const row = database.prepare(
+      `SELECT "value" FROM "settings" WHERE "key" = ? LIMIT 1`,
+    ).get("global_proxy_url") as UnknownRecord | undefined;
+    return row?.value;
+  } catch {
+    return undefined;
+  }
+}
+
+interface CodexAuthToken {
+  accessToken: string;
+  accountId: string | null;
+}
+
+function jwtExpirySeconds(token: string): number | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as UnknownRecord;
+    const expiry = typeof payload.exp === "number" ? payload.exp : Number(payload.exp);
+    return Number.isFinite(expiry) ? expiry : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCodexAuthToken(homePath: string): CodexAuthToken | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(homePath, ".codex", "auth.json"), "utf8")) as UnknownRecord;
+    const tokenRecord = isRecord(parsed.tokens) ? parsed.tokens : parsed;
+    const accessToken = typeof tokenRecord.access_token === "string" ? tokenRecord.access_token.trim() : "";
+    if (!isUsableSecret(accessToken)) return null;
+    const expiry = jwtExpirySeconds(accessToken);
+    if (expiry !== null && expiry <= Math.floor(Date.now() / 1000)) return null;
+    const accountIdValue = tokenRecord.account_id ?? parsed.account_id;
+    const accountId = typeof accountIdValue === "string" && accountIdValue.trim()
+      ? accountIdValue.trim().slice(0, 256)
+      : null;
+    return { accessToken, accountId };
+  } catch {
+    return null;
+  }
+}
+
+function safeProxyUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if ((url.protocol !== "http:" && url.protocol !== "https:")
+      || !url.hostname
+      || !url.port
+      || url.username
+      || url.password
+      || url.pathname !== "/"
+      || url.search
+      || url.hash) return null;
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads only the active CC Switch provider's usage-query metadata in main. */
+export function readCcSwitchUsageContext(
+  app: CcSwitchAppType,
+  expectedApiSourceId?: string | null,
+  homePath = homedir(),
+): CcSwitchUsageContext | null {
+  const databasePath = join(homePath, ".cc-switch", "cc-switch.db");
+  if (!existsSync(databasePath)) return null;
+  let database: DatabaseSync | null = null;
+  try {
+    database = new DatabaseSync(databasePath, { readOnly: true });
+    const providerRows = readAllowlistedRows(database, "providers", [
+      "id", "app_type", "name", "provider_type", "is_current", "sort_index", "settings_config", "meta",
+      "usage_enabled", "usage_script", "usage_api_key", "usage_base_url", "usage_access_token", "usage_user_id", "usage_timeout",
+    ]);
+    const endpointRows = readAllowlistedRows(database, "provider_endpoints", ["provider_id", "app_type", "url"]);
+    const currentRows = providerRows
+      .filter((candidate) => normalizeAppType(candidate.app_type) === app && booleanValue(candidate.is_current))
+      .sort((left, right) => (typeof left.sort_index === "number" ? left.sort_index : Number.MAX_SAFE_INTEGER)
+        - (typeof right.sort_index === "number" ? right.sort_index : Number.MAX_SAFE_INTEGER))[0];
+    if (!currentRows) return null;
+    const currentProviderId = stringValue(currentRows.id) ?? (typeof currentRows.id === "number" ? String(currentRows.id) : null);
+    if (!currentProviderId) return null;
+    const currentApiSourceId = `cc-switch:api:${app}:${currentProviderId.slice(0, 80)}`;
+    if (expectedApiSourceId && expectedApiSourceId !== currentApiSourceId) return null;
+    const row = currentRows;
+    const candidates: UsageContextCandidates = {
+      model: null, baseUrl: null, apiKey: null, accessToken: null, userId: null,
+      usageEnabled: null, usageScript: null, usageTemplateType: null, timeoutSeconds: null, autoQueryIntervalMinutes: null,
+    };
+    const providerSettings = parseSettingsConfig(row.settings_config);
+    collectUsageContext(providerSettings, candidates);
+    collectUsageContext(parseSettingsConfig(row.meta), candidates);
+    collectUsageContext(row, candidates);
+    // Some CC Switch provider configs store the runtime credential under an
+    // environment key such as ANTHROPIC_AUTH_TOKEN. Reuse only this selected
+    // provider row, and only as a fallback for the dedicated usage credential.
+    if (!candidates.apiKey) {
+      const runtimeCandidates: RuntimeConfigCandidates = { baseUrl: null, apiKey: null, model: null, apiStyle: null };
+      collectRuntimeConfig(providerSettings, runtimeCandidates);
+      candidates.apiKey = runtimeCandidates.apiKey;
+    }
+    if (app === "codex" && candidates.usageTemplateType?.trim().toLowerCase() === "official_subscription") {
+      const auth = readCodexAuthToken(homePath);
+      const accountMatches = !auth?.accountId || !candidates.userId || auth.accountId === candidates.userId;
+      if (auth && accountMatches) {
+        candidates.accessToken = auth.accessToken;
+        candidates.userId ??= auth.accountId;
+      }
+    }
+    const providerId = stringValue(row.id) ?? (typeof row.id === "number" ? String(row.id) : null);
+    const endpoint = endpointRows.find((candidate) => {
+      const candidateId = stringValue(candidate.provider_id) ?? (typeof candidate.provider_id === "number" ? String(candidate.provider_id) : null);
+      return Boolean(providerId && candidateId === providerId);
+    });
+    candidates.baseUrl ??= safeUrl(endpoint?.url);
+    const rawProxyUrl = readGlobalProxyUrl(database);
+    const proxyUrl = safeProxyUrl(rawProxyUrl);
+    return {
+      app,
+      providerId: currentProviderId,
+      apiSourceId: currentApiSourceId,
+      providerType: stringValue(row.provider_type),
+      providerName: stringValue(row.name),
+      model: candidates.model,
+      baseUrl: candidates.baseUrl,
+      apiKey: candidates.apiKey,
+      accessToken: candidates.accessToken,
+      userId: candidates.userId,
+      usageEnabled: candidates.usageEnabled ?? Boolean(candidates.usageScript),
+      usageScript: candidates.usageScript,
+      usageTemplateType: candidates.usageTemplateType,
+      timeoutSeconds: Math.max(1, Math.min(15, Math.round(candidates.timeoutSeconds ?? 10))),
+      autoQueryIntervalMinutes: candidates.autoQueryIntervalMinutes === null
+        ? null
+        : Math.max(1, Math.min(24 * 60, Math.round(candidates.autoQueryIntervalMinutes))),
+      proxyUrl,
+      proxyUrlInvalid: typeof rawProxyUrl === "string" && rawProxyUrl.trim().length > 0 && proxyUrl === null,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { database?.close(); } catch { /* read-only close is best effort */ }
+  }
+}
+
 function booleanValue(value: unknown): boolean {
   return value === true || value === 1 || value === "1" || value === "true";
 }
@@ -576,7 +819,7 @@ export function readCcSwitchProfiles(homePath = homedir()): CcSwitchAgentProfile
         executionSupport,
         detail: executionSupport === "supported"
           ? "当前 API 配置可由现有 CLI 适配器读取"
-          : app === "unknown" || app === "claude-desktop" || app === "gemini" || app === "opencode" || app === "openclaw"
+          : app === "unknown" || app === "claude-desktop" || app === "gemini" || app === "opencode" || app === "openclaw" || app === "dsh" || app === "workbuddy"
             ? "已导入 API 元数据；当前未支持执行适配器"
             : "已导入 API 配置；非当前卡片需完成隔离执行绑定",
       };

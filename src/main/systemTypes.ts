@@ -4,14 +4,23 @@ export type { CcSwitchCurrentConfig } from "../agents/types";
 
 export type CcSwitchTargetId = "claude-code" | "codex";
 
+export interface LaunchAtStartupStatus {
+  ok: boolean;
+  supported: boolean;
+  enabled: boolean;
+  detail: string;
+}
+
 export type CcSwitchAppType =
   | "claude-code"
   | "claude-desktop"
   | "codex"
+  | "dsh"
   | "gemini"
   | "opencode"
   | "openclaw"
   | "hermes"
+  | "workbuddy"
   | "unknown";
 
 export type CcSwitchAgentSyncState = "synced" | "stale" | "conflict" | "unavailable";
@@ -73,6 +82,7 @@ export interface UpdateAssetSummary {
 
 export interface UpdateCheckResult {
   state: Exclude<UpdateCheckState, "checking">;
+  versionSource: "signed-manifest" | "github-release" | null;
   currentVersion: string;
   latestVersion: string | null;
   publishedAt: string | null;
@@ -80,5 +90,19 @@ export interface UpdateCheckResult {
   releasePageUrl: string | null;
   assets: UpdateAssetSummary[];
   checkedAt: number | null;
+  detail: string;
+}
+
+export interface UpdateDownloadProgress {
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+  state: "downloading" | "verified";
+}
+
+export interface UpdateDownloadResult {
+  ok: boolean;
+  kind?: "nsis" | "portable";
+  fileName?: string;
   detail: string;
 }

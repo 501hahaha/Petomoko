@@ -45,9 +45,22 @@ export class WeChatChannelAdapter implements BotChannelAdapter {
     };
   }
 
+  shouldRetrySend(): boolean {
+    return !this.bridge.hasStaleContext;
+  }
+
   send(message: OutboundMessage): Promise<boolean> {
     return message.conversationId
-      ? this.bridge.sendReplyTo(message.conversationId, message.text, message.contextToken)
+      ? this.bridge.sendReplyTo(
+        message.conversationId,
+        message.text,
+        message.contextToken,
+        message.expectedAccountId,
+        undefined,
+        message.eventType !== "task-notification",
+        message.eventType === "task-notification",
+        message.eventType ?? "reply",
+      )
       : this.bridge.sendReply(message.text);
   }
 
@@ -81,7 +94,6 @@ export class WeChatChannelAdapter implements BotChannelAdapter {
           timestamp: Date.now(),
           action: event.action,
           contextToken: event.contextToken,
-          raw: event,
         },
       });
       return;

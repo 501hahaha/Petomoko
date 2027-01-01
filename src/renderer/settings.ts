@@ -1,23 +1,31 @@
 import "./settings.css";
 import { AGENT_CAPABILITY_IDS, AGENT_CAPABILITY_LABELS, agentSupportsZeroToken, defaultAgentCapabilityPolicy, defaultAgentConfigs, fullAgentCapabilityPolicy, isAgentAdded } from "../agents/types";
 import { agentModelOptionId } from "../agents/types";
-import type { AgentCapability, AgentCapabilityPermission, AgentConfig, AgentHealthCheckResult, AgentModelOption, AgentModelProvider, AgentTestResult, LocalAgentInfo } from "../agents/types";
-import type { CcSwitchStatus, UpdateCheckResult } from "../main/systemTypes";
-import type { PenguinPetApi } from "./types";
-import type { AgentProvider, LocalDataSummary, PetPerceptionSettings, PetSettings, PetStatusLightMotion, PetStyle, PetTheme, TaskNotificationMode, ZeroTokenSettings } from "../settings/types";
+import { parseCommandArgs } from "../agents/command";
+import { managedCliAdapter } from "../agents/cliIdentity";
+import type { AgentCapability, AgentCapabilityPermission, AgentConfig, AgentHealthCheckResult, AgentModelOption, AgentTestResult, LocalAgentInfo } from "../agents/types";
+import type { CcSwitchImportResult, CcSwitchStatus, LaunchAtStartupStatus, UpdateCheckResult } from "../main/systemTypes";
+import type { AgentWindowFollowStatus, DesktopCaptureDisplay, PenguinPetApi } from "./types";
+import { isPresetPetStyleSource, isProtectedPetStyle } from "../settings/types";
+import { MAX_PET_STYLE_STATE_COUNT, PET_STYLE_STATE_PRESETS, type AgentProvider, type LocalDataSummary, type MemoryAutomationStatus, type PetPerceptionSettings, type PetSettings, type PetStatusLightMotion, type PetStoreAuthActionResult, type PetStoreCatalogItem, type PetStoreCatalogSnapshot, type PetStoreClientSnapshot, type PetStoreEntitlement, type PetStoreOrderActionResult, type PetStoreOrderSummary, type PetStoreOrdersSnapshot, type PetStorePurchaseInstallResult, type PetStyle, type PetTheme, type TaskNotificationMode, type ZeroTokenSettings } from "../settings/types";
 import type { AgentTaskActivity, AgentTaskSnapshot, AgentTaskSurface, PetPerceptionEvent, PetPerceptionSnapshot } from "../main/pet/perceptionTypes";
 import type { MemoryEntry } from "../main/agents/orchestrationTypes";
 import type { PetState } from "../pet/PetStateMachine";
 import type { ChannelStatus } from "../main/channels/types";
 import type { QQQrLoginEvent } from "../main/channels/qqQrLogin";
+import { balanceQuotaDisplayLabel, balanceQuotaDisplayValue, balanceQuotaBandKind, balanceQuotaBandPercent, balanceQuotaDayBalanceText, balanceQuotaDayDetailText, balanceQuotaHasDailyUsage, balanceQuotaHasData, balanceQuotaUsageLevel, balanceQuotaResetCountdown, balanceQuotaVisibleEntries } from "./balanceQuotaPresentation";
+import { balanceQuotaChannelIconUrl, balanceQuotaInlineIcon } from "./balanceQuotaIcons";
 import type { FeishuQrLoginEvent } from "../main/channels/feishuQrLogin";
 import type { WeChatConnectionState, WeChatQrLoginStatus, WeChatStatus } from "../main/wechat/events";
 import { renderAgentBrandIcon } from "./agentBrandIcons";
+import { collectBotStatusIdentifiers, presentBotStatusDetail } from "./botStatusPresentation";
 import { zeroTokenModelLabel } from "../main/agents/ZeroTokenModel";
 import type { ZeroTokenProviderStatus } from "../main/agents/ZeroTokenProvider";
+import type { BalanceQuotaProviderSnapshot, BalanceQuotaSnapshot } from "../main/balanceQuota";
+import { ProjectHubView, renderProjectHubShell } from "./projectHubView";
 
-type SettingsPage = "home" | "appearance" | "personalization" | "bots" | "agents" | "agent-add" | "agent-detail" | "pet-styles" | "perception" | "perception-detail" | "perception-advanced" | "memory" | "memory-all" | "diagnostics" | "data" | "about" | "wechat" | "qq" | "feishu" | "dingtalk";
-type PerceptionDetail = "companion" | "interaction" | "task-feedback" | "position" | "movement" | "status-light";
+type SettingsPage = "home" | "appearance" | "personalization" | "bots" | "agents" | "agent-add" | "agent-detail" | "project-hub" | "pet-styles" | "perception" | "perception-detail" | "memory" | "memory-all" | "diagnostics" | "data" | "about" | "wechat" | "qq" | "feishu" | "dingtalk";
+type PerceptionDetail = "companion";
 
 const api = (window as Window & { penguinPet: PenguinPetApi }).penguinPet;
 const app = document.querySelector<HTMLDivElement>("#app");
@@ -30,7 +38,7 @@ const appRoot = app;
 
 app.innerHTML = `
   <main class="settings-shell">
-    <section class="settings-card" aria-label="小企鹅设置">
+    <section class="settings-card" aria-label="Petomoko 设置">
       <div class="settings-deco settings-deco--one">✦</div>
       <div class="settings-deco settings-deco--two">♡</div>
       <header class="settings-header" title="拖动这里移动设置窗口">
@@ -263,12 +271,16 @@ function showConfirm(title: string, body: string, options?: { confirmLabel?: str
 }
 
 let currentPage: SettingsPage = "home";
+let projectHubView: ProjectHubView | null = null;
+let projectHubScreen: "portfolio" | "project" = "portfolio";
 let perceptionDetail: PerceptionDetail = "companion";
 let renderedPage: SettingsPage | null = null;
 let themeTransitionSequence = 0;
 let customSelectSequence = 0;
 let persistedSettings: PetSettings | null = null;
 let draftSettings: PetSettings | null = null;
+let launchAtStartupStatus: LaunchAtStartupStatus | null = null;
+let launchAtStartupSaving = false;
 let dirty = false;
 let saving = false;
 let perceptionAutoSaveTimer: number | null = null;
@@ -279,6 +291,14 @@ let discoveringAgents = false;
 let agentDiscoveryTimer: number | null = null;
 let discoveryError = "";
 let agentDetailDraft: AgentConfig | null = null;
+let agentModelOptions: AgentModelOption[] = [];
+let agentModelLoading = false;
+let agentModelMessage = "";
+let agentDetailSequence = 0;
+let agentModelRequestSequence = 0;
+let screenCaptureDisplays: DesktopCaptureDisplay[] = [];
+let screenCaptureStatus: AgentWindowFollowStatus | null = null;
+let screenCaptureRequestSequence = 0;
 let agentTestRunning = false;
 let agentTestMessage = "";
 let agentTestOk = false;
@@ -290,11 +310,17 @@ let ccSwitchStatus: CcSwitchStatus | null = null;
 let ccSwitchStatusLoading = false;
 let ccSwitchStatusMessage = "";
 let ccSwitchBindingLoading = false;
+let ccSwitchImportResult: CcSwitchImportResult | null = null;
 let zeroTokenStatus: ZeroTokenProviderStatus | null = null;
 let zeroTokenStatusLoading = false;
 let zeroTokenMessage = "";
+let balanceQuotaSnapshot: BalanceQuotaSnapshot | null = null;
+let balanceQuotaProviderSnapshots: BalanceQuotaProviderSnapshot[] = [];
+let balanceQuotaRefreshing = false;
 let updateResult: UpdateCheckResult | null = null;
 let updateChecking = false;
+let updateDownloading = false;
+let updateDownloadPercent = 0;
 let updateMessage = "";
 type UpdateFeedbackState = "idle" | "checking" | "current" | "available" | "error";
 let updateFeedbackState: UpdateFeedbackState = "idle";
@@ -319,6 +345,10 @@ let deletingManagedData = false;
 let memoryEntries: MemoryEntry[] = [];
 let memoryLoading = false;
 let memoryOrganizing = false;
+let memoryAutomationStatus: MemoryAutomationStatus | null = null;
+let memoryAutomationStatusLoading = false;
+let memoryAutomationPollingTimer: number | null = null;
+let autoMemorySaving = false;
 let memoryMessage = "";
 let importingPetStyle = false;
 let petStyleMessage = "";
@@ -330,6 +360,48 @@ type PetStyleMessageTone = "info" | "success" | "error";
 let petStyleMessageTone: PetStyleMessageTone = "info";
 let customStateFormOpen = false;
 let petStyleEditorId = "default-penguin";
+let petStyleWorkspaceView: "styles" | "store" = "styles";
+// Store redemption is offline: a signed code is verified in main against the pinned key
+// table, so this state never holds a credential and the input value is only ever a draft.
+let petStoreRedeemCode = "";
+let petStoreRedeeming = false;
+let petStoreInstalling = false;
+/** Set when an install succeeded: its `finally` repaints the style page instead of the region. */
+let installedStylePending = false;
+let petStoreMessage = "";
+let petStoreMessageTone: "info" | "error" | "success" = "info";
+let petStoreEntitlements: PetStoreEntitlement[] = [];
+let petStoreOnlineEntitlements: PetStoreEntitlement[] = [];
+let petStoreEntitlementsLoaded = false;
+let petStoreCatalogItems: PetStoreCatalogItem[] = [];
+let petStoreCatalogLoaded = false;
+let petStoreCatalogServiceStatus: PetStoreCatalogSnapshot["serviceStatus"] = "not-configured";
+let petStoreClientSnapshot: PetStoreClientSnapshot | null = null;
+let petStoreAccountBusy = false;
+let petStoreAccountMessage = "";
+let petStoreAccountMessageTone: "info" | "error" | "success" = "info";
+/** Desktop WeChat sign-in: the mini program code being scanned and its poll timer. */
+let petStoreWechatLogin: { ticket: string; qrDataUrl: string; expiresAt: string } | null = null;
+let petStoreWechatLoginBusy = false;
+let petStoreWechatLoginMessage = "";
+let petStoreWechatLoginTone: "info" | "error" | "success" = "info";
+let petStoreWechatLoginTimer: number | null = null;
+let petStoreCurrentOrder: PetStoreOrderSummary | null = null;
+let petStoreOrderHistory: PetStoreOrderSummary[] = [];
+let petStoreHiddenRecentOrderIds = new Set<string>();
+const petStoreSelectedRecentOrderIds = new Set<string>();
+let petStoreRecentRemovalBusy = false;
+let petStoreRecentRemovalMessage = "";
+let petStoreOrderDetailsOpen = false;
+let petStoreOrdersServiceStatus: PetStoreOrdersSnapshot["serviceStatus"] = "not-configured";
+let petStoreOrderQrDataUrl = "";
+let petStoreOrderQrExpiresAt = "";
+let petStoreOrderPaymentMode: "wechat-native" | "wechat-mini-program" = "wechat-native";
+let petStoreOrderPollingTimer: number | null = null;
+let petStoreOrderInstalled = false;
+let petStoreOrderBusy = false;
+let petStoreOrderMessage = "";
+let petStoreOrderMessageTone: "info" | "error" | "success" = "info";
 let petStyleRenameId: string | null = null;
 let wechatStatus: WeChatStatus = {
   state: "disconnected",
@@ -371,11 +443,22 @@ let loggingOutWeChat = false;
 let qrLoginState: { status: WeChatQrLoginStatus; detail: string; qrDataUrl?: string; accountId?: string } | null = null;
 let qqQrLoginState: QQQrLoginEvent | null = null;
 let feishuQrLoginState: FeishuQrLoginEvent | null = null;
-let advancedWeChatOpen = false;
 const revealedWeChatIds = new Set<string>();
-const FIRST_USE_GUIDE_KEY = "penguin.wechat.first-use-guide.v1";
+const revealedBotIdentifiers = new Set<string>();
+let qqQrVisibilityGeneration = 0;
+let feishuQrVisibilityGeneration = 0;
+interface BotIdentifierPointerSelection {
+  input: HTMLInputElement;
+  key: string;
+  value: string;
+  start: number | null;
+  end: number | null;
+  direction: "forward" | "backward" | "none" | null;
+}
+const botIdentifierPointerSelections = new WeakMap<HTMLButtonElement, BotIdentifierPointerSelection>();
 const PERSONALIZATION_REPLY_STYLE_KEY = "penguin.personalization.reply-style.v1";
 const PERSONALIZATION_AUTO_MEMORY_KEY = "penguin.personalization.auto-memory.v1";
+let memoryAutoPreferenceMigrated = false;
 type ReplyStyle = "balanced" | "concise" | "warm" | "detailed";
 const REPLY_STYLE_LABELS: Record<ReplyStyle, string> = {
   balanced: "温柔",
@@ -389,12 +472,28 @@ function readReplyStyle(): ReplyStyle {
   return value === "balanced" || value === "concise" || value === "warm" || value === "detailed" ? value : "balanced";
 }
 
-function readAutoMemoryEnabled(): boolean {
-  return localStorage.getItem(PERSONALIZATION_AUTO_MEMORY_KEY) !== "off";
-}
-
 let replyStyle: ReplyStyle = readReplyStyle();
-let autoMemoryEnabled = readAutoMemoryEnabled();
+let autoMemoryEnabled = true;
+
+function syncAutoMemorySetting(settings: PetSettings): void {
+  if (!memoryAutoPreferenceMigrated) {
+    const legacyPreference = localStorage.getItem(PERSONALIZATION_AUTO_MEMORY_KEY);
+    memoryAutoPreferenceMigrated = true;
+    if (legacyPreference === "on" || legacyPreference === "off") {
+      localStorage.removeItem(PERSONALIZATION_AUTO_MEMORY_KEY);
+      autoMemoryEnabled = legacyPreference === "on";
+      if (settings.autoMemory !== autoMemoryEnabled) {
+        void api.settings.update({ autoMemory: autoMemoryEnabled }).catch((error) => {
+          console.error("Unable to migrate automatic memory setting.", error);
+        });
+      }
+      updateMemoryAutomationToggleView();
+      return;
+    }
+  }
+  autoMemoryEnabled = settings.autoMemory;
+  updateMemoryAutomationToggleView();
+}
 
 function applyTheme(theme: PetTheme, animate = false): void {
   const root = document.documentElement;
@@ -447,8 +546,6 @@ function softRefresh(element: HTMLElement | null): void {
   element.classList.add("is-soft-refreshing");
   window.setTimeout(() => element.classList.remove("is-soft-refreshing"), 360);
 }
-
-let firstUseGuideVisible = localStorage.getItem(FIRST_USE_GUIDE_KEY) !== "seen";
 
 function cloneSettings(settings: PetSettings): PetSettings {
   return {
@@ -535,23 +632,78 @@ function selectedAgentModel(config: AgentConfig): AgentModelOption | null {
     : null;
 }
 
-function brandKeyFromIdentity(value: string | null | undefined): string | null {
-  const identity = (value || "").toLowerCase();
-  if (identity.includes("claude") || identity.includes("anthropic")) return "claude";
-  if (identity.includes("codex") || identity.includes("openai")) return "codex";
-  if (identity.includes("gemini") || identity.includes("google")) return "gemini";
-  if (identity.includes("hermes")) return "hermes";
-  if (identity.includes("opencode")) return "opencode";
-  if (identity.includes("openclaw")) return "openclaw";
-  return null;
+function detailManagedCliAdapter(config: AgentConfig): "dsh" | "codebuddy" | null {
+  return managedCliAdapter(config);
+}
+
+function agentUsesDshCustomPatch(config: AgentConfig): boolean {
+  return detailManagedCliAdapter(config) === "dsh"
+    && parseCommandArgs(config.args).some((arg) => arg.toLowerCase() === "--patch" || arg.toLowerCase().startsWith("--patch="));
+}
+
+function agentModelSourceLabel(source: AgentModelOption["source"]): string {
+  if (source === "cli-help") return "本机 CLI 帮助";
+  if (source === "dsh-default") return "本机 Harness 默认目录";
+  if (source === "cc-switch-catalog" || source === "cc-switch-current") return "CC Switch";
+  if (source === "manual") return "手动输入";
+  return "当前配置";
+}
+
+type AgentBrandKey = "claude" | "codex" | "dsh" | "gemini" | "hermes" | "opencode" | "openclaw" | "workbuddy";
+
+const SOURCE_APP_BRAND_KEYS: Record<string, AgentBrandKey> = {
+  "claude-code": "claude",
+  "claude-desktop": "claude",
+  codex: "codex",
+  dsh: "dsh",
+  gemini: "gemini",
+  hermes: "hermes",
+  opencode: "opencode",
+  openclaw: "openclaw",
+  workbuddy: "workbuddy",
+};
+
+const PROVIDER_BRAND_KEYS: Record<string, AgentBrandKey> = {
+  claude: "claude",
+  anthropic: "claude",
+  codex: "codex",
+  openai: "codex",
+  gemini: "gemini",
+  google: "gemini",
+  hermes: "hermes",
+  opencode: "opencode",
+  openclaw: "openclaw",
+};
+
+const AGENT_ID_BRAND_KEYS: Record<string, AgentBrandKey> = {
+  claude: "claude",
+  "claude-code": "claude",
+  "claude-desktop": "claude",
+  codex: "codex",
+  dsh: "dsh",
+  "dsh-cli": "dsh",
+  gemini: "gemini",
+  "gemini-cli": "gemini",
+  hermes: "hermes",
+  opencode: "opencode",
+  openclaw: "openclaw",
+  workbuddy: "workbuddy",
+  codebuddy: "workbuddy",
+};
+
+function exactAgentBrandKey(value: string | null | undefined, aliases: Record<string, AgentBrandKey>): AgentBrandKey | null {
+  return value ? aliases[value.trim().toLowerCase()] ?? null : null;
+}
+
+function resolveAgentBrandKey(identity: { sourceApp?: string | null; provider?: string | null; id?: string | null }): string {
+  return exactAgentBrandKey(identity.sourceApp, SOURCE_APP_BRAND_KEYS)
+    || exactAgentBrandKey(identity.provider, PROVIDER_BRAND_KEYS)
+    || exactAgentBrandKey(identity.id, AGENT_ID_BRAND_KEYS)
+    || "custom";
 }
 
 function agentBrandKey(config: AgentConfig): string {
-  // sourceApp/provider identify the local Agent itself. CCS iconKey belongs to
-  // the imported API profile and must not replace the card's Agent identity.
-  return brandKeyFromIdentity(`${config.sourceApp || ""} ${config.provider || ""}`)
-    || brandKeyFromIdentity(config.iconKey)
-    || "custom";
+  return resolveAgentBrandKey(config);
 }
 
 function agentIconClass(config: AgentConfig): string {
@@ -584,6 +736,8 @@ function agentCardMeta(config: AgentConfig, settings: PetSettings | null = draft
   if (config.provider === "codex") return "Codex";
   if (config.provider === "claude") return "Claude";
   if (config.provider === "hermes") return "Hermes";
+  if (config.sourceApp === "dsh") return "DeepSeek Harness";
+  if (config.sourceApp === "workbuddy") return "CodeBuddy CLI";
   return "自定义 Agent";
 }
 
@@ -620,7 +774,7 @@ function configFromDiscovery(agent: LocalAgentInfo): AgentConfig | null {
     provider: agent.provider ?? "custom",
     protocol: agent.provider === "claude" ? "claude-cli" : agent.provider === "codex" ? "codex-cli" : agent.provider === "hermes" ? "hermes-cli" : "custom",
     command: agent.command,
-    args: "",
+    args: agent.defaultArgs ?? "",
     workingDirectory: "",
     enabled: true,
     agentCardVisible: true,
@@ -631,6 +785,8 @@ function configFromDiscovery(agent: LocalAgentInfo): AgentConfig | null {
 }
 
 function agentDescription(config: AgentConfig): string {
+  if (config.sourceApp === "dsh") return "DeepSeek Harness · headless stdin";
+  if (config.sourceApp === "workbuddy") return "CodeBuddy CLI · 本机 headless（不等于 WorkBuddy 桌面应用）";
   if (config.sourceApp === "openclaw") return "OpenClaw 会话适配 · Gateway";
   if (config.provider === "codex") return "Codex app-server · CLI 兜底";
   if (config.provider === "hermes") return "Hermes CLI · CCS 兜底";
@@ -663,13 +819,35 @@ function wechatStateLabel(state: WeChatConnectionState): string {
 function formatWeChatStatusText(status: WeChatStatus): string {
   const stateLabel = wechatStateLabel(status.state);
   if (status.state === "disconnected" || status.state === "logged-out") return stateLabel;
-  const detail = status.detail.trim();
+  const detail = presentBotStatusDetail(status.detail, botStatusIdentifiers([status.accountId]), status.state).trim();
   if (!detail) return stateLabel;
   if (status.connected && detail.includes("会话上下文已失效")) {
     const refreshDetail = detail.replace(/^已连接/, "").replace(/^[，,]/, "").trim();
     return [stateLabel, refreshDetail || "请先向 Bot 发一条消息"].join(String.fromCharCode(10));
   }
   return detail.startsWith(stateLabel) ? detail : `${stateLabel} · ${detail}`;
+}
+
+function botStatusIdentifiers(additional: Array<string | undefined> = []): string[] {
+  const settings = draftSettings ?? persistedSettings;
+  return collectBotStatusIdentifiers([
+    ...(settings?.wechatAccounts.flatMap((account) => [account.id]) ?? []),
+    ...(settings?.qqAccounts.flatMap((account) => [account.id, account.appId]) ?? []),
+    ...(settings?.feishuAccounts.flatMap((account) => [account.id, account.appId]) ?? []),
+    ...(settings?.dingtalkAccounts.flatMap((account) => [account.id, account.clientId]) ?? []),
+    qqForm.id, qqForm.appId,
+    feishuForm.id, feishuForm.appId,
+    dingtalkForm.id, dingtalkForm.clientId,
+    wechatStatus.accountId, qqStatus?.accountId, feishuStatus?.accountId, dingtalkStatus?.accountId,
+    qrLoginState?.accountId, qqQrLoginState?.appId,
+    feishuQrLoginState?.appId,
+    ...additional,
+  ]);
+}
+
+function presentChannelDetail(status: Pick<ChannelStatus, "detail" | "state" | "accountId"> | null | undefined, additional: Array<string | undefined> = []): string {
+  if (!status) return "";
+  return presentBotStatusDetail(status.detail, botStatusIdentifiers([status.accountId, ...additional]), status.state);
 }
 
 function compactStatusError(value: string, maxLength = 76): string {
@@ -799,7 +977,7 @@ function renderDiagnosticsChannels(settings: PetSettings): string {
   }
   return diagnosticChannelStatuses.map((status) => {
     const failure = status.lastError
-      ? `最近错误：${sanitizeDiagnosticText(status.lastError, 100)}`
+      ? `最近错误：${sanitizeDiagnosticText(presentBotStatusDetail(status.lastError, botStatusIdentifiers([status.accountId])), 100)}`
       : status.state === "failed" ? "最近错误：连接失败" : "无最近错误";
     return `
       <article class="diagnostics-row diagnostics-row--${status.state === "connected" ? "is-ok" : status.state === "failed" ? "is-error" : "is-muted"}">
@@ -818,7 +996,7 @@ function renderDiagnosticsChannels(settings: PetSettings): string {
 
 function buildDiagnosticsReport(settings: PetSettings): string {
   const lines = [
-    "Penguin Desktop Pet 诊断摘要",
+    "Petomoko 诊断摘要",
     `应用版本：${diagnosticAppVersion || "未知"}`,
     `生成时间：${new Date().toISOString()}`,
     "隐私说明：本摘要不包含 token、App Secret、完整本地路径、账号 ID 或聊天正文。",
@@ -839,7 +1017,7 @@ function buildDiagnosticsReport(settings: PetSettings): string {
   } else {
     for (const status of diagnosticChannelStatuses) {
       lines.push(`- ${diagnosticChannelName(status.platform)} | ${channelStateLabel(status)} | 重试：${status.retryCount}`);
-      if (status.lastError) lines.push(`  最近错误：${sanitizeDiagnosticText(status.lastError, 140)}`);
+      if (status.lastError) lines.push(`  最近错误：${sanitizeDiagnosticText(presentBotStatusDetail(status.lastError, botStatusIdentifiers([status.accountId])), 140)}`);
     }
   }
   lines.push("", `已加入 Agent 卡片数：${cardAgentConfigs(settings).length}`, `已配置 Bot 账号数：${settings.wechatAccounts.length + settings.qqAccounts.length + settings.feishuAccounts.length + settings.dingtalkAccounts.length}`);
@@ -848,7 +1026,7 @@ function buildDiagnosticsReport(settings: PetSettings): string {
 
 function renderWeChatDiagnostics(): string {
   const details: string[] = [];
-  if (wechatStatus.lastError) details.push(`最近错误：${escapeHtml(compactStatusError(wechatStatus.lastError))}`);
+  if (wechatStatus.lastError) details.push(`最近错误：${escapeHtml(compactStatusError(presentBotStatusDetail(wechatStatus.lastError, botStatusIdentifiers([wechatStatus.accountId]))))}`);
   if (wechatStatus.retryCount > 0) details.push(`重试 ${wechatStatus.retryCount} 次`);
   if (wechatStatus.nextRetryAt) details.push(`下次：${new Date(wechatStatus.nextRetryAt).toLocaleTimeString()}`);
   return `<small id="wechat-connection-diagnostics" class="wechat-connection-card__diagnostics" ${details.length > 0 ? "" : "hidden"}>${details.join(" · ")}</small>`;
@@ -856,7 +1034,9 @@ function renderWeChatDiagnostics(): string {
 
 function discoveryStatusLabel(agent: LocalAgentInfo): string {
   if (agent.status === "available") return agent.supported ? "可用" : "已发现 · 待适配";
-  if (agent.status === "not-installed") return "未安装";
+  if (agent.status === "not-installed") {
+    return agent.sourceApp === "dsh" || agent.sourceApp === "workbuddy" ? "未发现 CLI" : "未安装";
+  }
   if (agent.status === "desktop-only") return "桌面工具 · 待适配";
   return "检测异常";
 }
@@ -884,7 +1064,7 @@ function discoveryCommandSummary(agent: LocalAgentInfo): string {
 }
 
 function discoveryBrandKey(agent: LocalAgentInfo): string {
-  return brandKeyFromIdentity(`${agent.sourceApp || ""} ${agent.provider || ""}`) || "custom";
+  return resolveAgentBrandKey(agent);
 }
 
 function discoveryIconClass(agent: LocalAgentInfo): string {
@@ -917,8 +1097,9 @@ function renderDiscoveryResults(): string {
     const isAdded = Boolean(existing && existing.agentCardVisible !== false);
     const statusLabel = isAdded ? "已添加" : discoveryStatusLabel(agent);
     const commandSummary = discoveryCommandSummary(agent);
+    const unavailableAction = agent.sourceApp === "dsh" || agent.sourceApp === "workbuddy" ? "就绪后添加" : "安装后添加";
     const action = agent.command
-      ? `<button class="agent-discovery-card__action ${isAdded ? "is-added" : ""}" type="button" data-toggle-discovered="${escapeHtml(agent.id)}" aria-label="${escapeHtml(isAdded ? `${agent.name} 已添加到 Agent 卡片` : `添加 ${agent.name} 到 Agent 卡片`)}" ${available ? "" : "disabled"}>${isAdded ? "已添加" : available ? "添加" : "安装后添加"}</button>`
+      ? `<button class="agent-discovery-card__action ${isAdded ? "is-added" : ""}" type="button" data-toggle-discovered="${escapeHtml(agent.id)}" aria-label="${escapeHtml(isAdded ? `${agent.name} 已添加到 Agent 卡片` : `添加 ${agent.name} 到 Agent 卡片`)}" ${available ? "" : "disabled"}>${isAdded ? "已添加" : available ? "添加" : unavailableAction}</button>`
       : "";
     const statusMarkup = isAdded
       ? ""
@@ -960,7 +1141,34 @@ function updateAgentDiscoveryView(): void {
   if (importButton) {
     const buttonState = ccSwitchImportButtonState();
     importButton.disabled = buttonState.disabled;
-    importButton.textContent = buttonState.label;
+    const label = importButton.querySelector<HTMLElement>(".agent-directory__import-label");
+    if (label) label.textContent = buttonState.label;
+    importButton.title = buttonState.label;
+    importButton.setAttribute("aria-label", buttonState.label);
+  }
+
+  const feedback = contentControl.querySelector<HTMLElement>("#ccswitch-sync-feedback");
+  if (feedback) {
+    let message = "";
+    if (ccSwitchStatusLoading || ccSwitchBindingLoading) {
+      message = "正在检查 CCS 配置并同步到已有 Agent…";
+    } else if (ccSwitchStatusMessage === "read-error") {
+      message = "CCS 状态读取失败，请检查 CCS 配置。";
+    } else if (ccSwitchStatusMessage === "sync-error") {
+      message = "CCS 配置同步失败，请稍后重试。";
+    } else if (ccSwitchImportResult?.boundCount) {
+      message = `已同步到 ${ccSwitchImportResult.boundCount} 个已有 Agent，跳过 ${ccSwitchImportResult.skippedCount} 项；不会创建新 Agent。`;
+    } else if (ccSwitchImportResult && ccSwitchImportResult.skippedCount > 0) {
+      message = `未匹配到已有 Agent，跳过 ${ccSwitchImportResult.skippedCount} 项；不会创建新 Agent。`;
+    } else if (ccSwitchStatus?.state === "not-found") {
+      message = "未检测到 CCS 配置。";
+    } else if (ccSwitchStatus?.state === "error") {
+      message = "CCS 配置读取异常，未能完成同步。";
+    } else if (ccSwitchImportResult) {
+      message = "未发现可同步的 CCS 配置。";
+    }
+    feedback.textContent = message;
+    feedback.hidden = message.length === 0;
   }
 }
 
@@ -1031,12 +1239,27 @@ type IconBadgeName =
   | "feishu"
   | "dingtalk";
 
+type BotPlatformIconName = "wechat" | "qq" | "feishu" | "dingtalk";
+
+// Apple App Store client icons, used only to identify the matching bot channel.
+// App IDs: WeChat 414478124, QQ 444934666, Feishu 1401729613, DingTalk 930368978.
+const botPlatformIconSources: Record<BotPlatformIconName, string> = {
+  wechat: new URL("../../assets/platform-icons/wechat.jpg", import.meta.url).href,
+  qq: new URL("../../assets/platform-icons/qq.jpg", import.meta.url).href,
+  feishu: new URL("../../assets/platform-icons/feishu.jpg", import.meta.url).href,
+  dingtalk: new URL("../../assets/platform-icons/dingtalk.jpg", import.meta.url).href,
+};
+
+function isBotPlatformIconName(icon: IconBadgeName): icon is BotPlatformIconName {
+  return icon === "wechat" || icon === "qq" || icon === "feishu" || icon === "dingtalk";
+}
+
 interface SettingCardProps {
   id: string;
   icon: IconBadgeName;
   iconColor: SettingCardIconColor;
   title: string;
-  description: string;
+  description?: string;
   badge?: string;
   /** Delegated action key; the renderer keeps handlers out of inline markup. */
   onClick?: string;
@@ -1045,7 +1268,12 @@ interface SettingCardProps {
 }
 
 function renderIconBadge(icon: IconBadgeName, color: SettingCardIconColor): string {
-  const paths: Record<IconBadgeName, string> = {
+  const badgeClass = `icon-badge icon-badge--${color}`;
+  if (isBotPlatformIconName(icon)) {
+    return `<span class="${badgeClass}" aria-hidden="true"><img class="icon-badge__brand-image" src="${escapeHtml(botPlatformIconSources[icon])}" alt="" draggable="false" /></span>`;
+  }
+
+  const paths: Record<Exclude<IconBadgeName, BotPlatformIconName>, string> = {
     sparkle: '<path d="M12 2.5 14 8l5.5 2-5.5 2-2 5.5-2-5.5-5.5-2L10 8l2-5.5Z"/><path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z"/>',
     chat: '<path d="M5 6.5h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/>',
     task: '<rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4"/><path d="m8.2 6.2.8.8 1.6-1.7"/>',
@@ -1078,12 +1306,8 @@ function renderIconBadge(icon: IconBadgeName, color: SettingCardIconColor): stri
     info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
     "pet-style": '<path d="M12 3.5 14 9l5.5 2-5.5 2-2 5.5-2-5.5-5.5-2 5.5-2 2-5.5Z"/>',
     "memory-all": '<path d="M6 5.5h10a2 2 0 0 1 2 2V19H8a2 2 0 0 1-2-2V5.5Z"/><path d="M6 7.5h-1a2 2 0 0 0-2 2V19h12M9 10h6M9 13h6"/>',
-    wechat: '<path d="M6.5 17.5c-2 0-3.5-1.3-3.5-3s1.5-3 3.5-3c.3 0 .6 0 .9.1C7.8 9.2 10.1 7.5 13 7.5c3.3 0 6 2.1 6 4.8 0 1.2-.5 2.3-1.4 3.2l.6 2-2.2-1a7 7 0 0 1-3 .6c-1 0-2-.2-2.8-.6-.9.6-2.1 1-3.7 1Z"/><path d="M9 12h.01M13 12h.01M16 14h.01"/>',
-    qq: '<path d="M6 15.5c-1.3 1.7-1.2 3.1-.5 3.1.5 0 1.1-.4 1.6-1 1.3 1.1 2.9 1.7 4.9 1.7s3.6-.6 4.9-1.7c.5.6 1.1 1 1.6 1 .7 0 .8-1.4-.5-3.1.2-.6.3-1.3.3-2C18.3 9.9 15.5 7 12 7s-6.3 2.9-6.3 6.5c0 .7.1 1.4.3 2Z"/><path d="M9 12h.01M15 12h.01"/>',
-    feishu: '<path d="m12 3 2.1 6.1L20 11l-5.9 1.9L12 19l-2.1-6.1L4 11l5.9-1.9L12 3Z"/><path d="m18.5 15 .6 1.5 1.4.5-1.4.5-.6 1.5-.6-1.5-1.4-.5 1.4-.5.6-1.5Z"/>',
-    dingtalk: '<path d="M5 6.5c2.4 1.3 4.7 2 7 2 1.7 0 3.3-.3 4.7-.9-1.1 2.4-2.7 4.2-4.7 5.4v3.5"/><path d="M8 18.5h5M10 15.5h4"/>'
   };
-  return `<span class="icon-badge icon-badge--${color}" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[icon]}</svg></span>`;
+  return `<span class="${badgeClass}" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[icon]}</svg></span>`;
 }
 
 /**
@@ -1097,7 +1321,7 @@ function renderSettingCardCompact(props: SettingCardProps): string {
   return `
     <button id="${escapeHtml(props.id)}" data-setting-action="${escapeHtml(actionKey)}" class="${className}" type="button"${props.ariaLabel ? ` aria-label="${escapeHtml(props.ariaLabel)}"` : ""}>
       ${renderIconBadge(props.icon, props.iconColor)}
-      <span class="setting-card__copy"><strong>${escapeHtml(props.title)}</strong><small>${escapeHtml(props.description)}</small></span>
+      <span class="setting-card__copy"><strong>${escapeHtml(props.title)}</strong>${props.description ? `<small>${escapeHtml(props.description)}</small>` : ""}</span>
       ${props.badge ? `<span class="setting-card__badge">${escapeHtml(props.badge)}</span>` : ""}
       <span class="setting-card__arrow" aria-hidden="true">&rsaquo;</span>
     </button>
@@ -1108,7 +1332,7 @@ interface PerceptionItemProps {
   icon: IconBadgeName;
   iconColor: SettingCardIconColor;
   title: string;
-  description: string;
+  description?: string;
   value: string;
   /** Delegated perception action key; the parent owns route/state changes. */
   onClick?: string;
@@ -1119,14 +1343,19 @@ function renderPerceptionItem(props: PerceptionItemProps): string {
   const valueMarkup = props.control
     ? props.control
     : `<span class="perception-item__value-text">${escapeHtml(props.value)}</span><span class="perception-item__arrow" aria-hidden="true">&rsaquo;</span>`;
-  const tag = props.onClick ? "button" : "div";
-  const attributes = props.onClick
+  const splitControlAction = Boolean(props.onClick && props.control);
+  const tag = props.onClick && !props.control ? "button" : "div";
+  const attributes = props.onClick && !props.control
     ? ` type="button" data-perception-action="${escapeHtml(props.onClick)}" aria-label="${escapeHtml(props.title)}"`
     : "";
+  const copyTag = splitControlAction ? "button" : "span";
+  const copyAttributes = splitControlAction
+    ? ` type="button" data-perception-action="${escapeHtml(props.onClick ?? "")}" aria-label="打开${escapeHtml(props.title)}详情"`
+    : "";
   return `
-    <${tag} class="perception-item${props.onClick ? " perception-item--interactive" : ""}"${attributes}>
+    <${tag} class="perception-item${props.onClick && !props.control ? " perception-item--interactive" : ""}${splitControlAction ? " perception-item--control-action" : ""}"${attributes}>
       ${renderIconBadge(props.icon, props.iconColor)}
-      <span class="perception-item__copy"><strong>${escapeHtml(props.title)}</strong><small>${escapeHtml(props.description)}</small></span>
+      <${copyTag} class="perception-item__copy${splitControlAction ? " perception-item__copy--action" : ""}"${copyAttributes}><strong>${escapeHtml(props.title)}</strong>${props.description ? `<small>${escapeHtml(props.description)}</small>` : ""}</${copyTag}>
       <span class="perception-item__value">${valueMarkup}</span>
     </${tag}>
   `;
@@ -1140,13 +1369,12 @@ function renderPerceptionCheckStatus(enabled: boolean): string {
   return `<span class="perception-check-status ${enabled ? "is-enabled" : ""}"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m4.5 10.5 3.2 3.2 7.8-8"/></svg><span>${enabled ? "已开启" : "未开启"}</span></span>`;
 }
 
-function renderPerceptionPageHeading(title: string, description: string): string {
+function renderPerceptionPageHeading(title: string): string {
   return `
     <div class="settings-title-row perception-settings-title">
       <div><div class="settings-page-kicker">PET PERCEPTION</div><h1>${escapeHtml(title)}</h1></div>
       <span id="perception-auto-save-state" class="settings-save-state perception-auto-save-state">${saving ? "正在保存…" : "✓ 已自动保存"}</span>
     </div>
-    <p class="settings-page-intro perception-page-intro">${escapeHtml(description)}</p>
   `;
 }
 
@@ -1180,8 +1408,10 @@ const PET_STYLE_STATE_META: Array<{ id: PetState; name: string }> = [
 ];
 
 function petStyleStateCount(style: PetStyle): number {
-  const configured = style.id === "default-penguin" ? PET_STYLE_STATE_META.length : (style.configuredStates?.length ?? 0);
-  return configured + (style.customStates?.length ?? 0);
+  const baseCount = isPresetPetStyleSource(style.source) || isProtectedPetStyle(style.id)
+    ? style.configuredStates?.length ?? PET_STYLE_STATE_META.length
+    : PET_STYLE_STATE_META.length;
+  return baseCount + (style.customStates?.length ?? 0);
 }
 
 function isPetStyleStateConfigured(style: PetStyle, state: PetState): boolean {
@@ -1453,6 +1683,7 @@ function agentTaskSourceLabel(source: AgentTaskSnapshot["tasks"][number]["source
   if (source === "codex-app-server") return "Codex app-server 事件";
   if (source === "codex-notify") return "Codex notify 事件";
   if (source === "claude-hook") return "Claude Hook 事件";
+  if (source === "dsh-session") return "DeepSeek Harness 会话事件";
   if (source === "manual-test") return "事件桥手动测试";
   if (source === "app-event") return "桌宠事件";
   return "Agent 注册表";
@@ -1718,28 +1949,31 @@ function renderPerceptionTrigger(settings: PetSettings): string {
 
 function renderPetPerceptionPage(settings: PetSettings): string {
   const perception = settings.petPerception;
+  const launchAtStartupEnabled = launchAtStartupStatus?.enabled ?? settings.launchAtStartup;
   return `
     <div class="settings-page settings-page--perception">
-      ${renderPerceptionPageHeading("桌宠感知", "让小卡拉米感知环境，主动陪伴你")}
+      ${renderPerceptionPageHeading("桌宠感知")}
       ${renderPerceptionStatusCard(settings)}
-      <div class="perception-section-title">互动方式</div>
+      <div class="perception-section-title">应用启动</div>
       ${renderPerceptionCard([
-        { icon: "bell", iconColor: "purple", title: "主动陪伴", description: "什么时候小卡拉米主动找你", value: "智能推荐", onClick: "companion" },
-        { icon: "target", iconColor: "green", title: "感知内容", description: "小卡拉米可以关注什么内容", value: "聊天 / 任务 / 应用状态", onClick: "advanced" },
-        { icon: "interaction", iconColor: "blue", title: "互动表现", description: "小卡拉米如何回应你", value: "动作 + 气泡", onClick: "interaction" },
-        { icon: "feedback", iconColor: "orange", title: "任务反馈", description: "任务完成后的反馈方式", value: "简要反馈", onClick: "task-feedback" },
+        {
+          icon: "event", iconColor: "blue", title: "开机自启动", value: "",
+          control: `<label class="cute-switch" title="${escapeHtml(launchAtStartupStatus?.detail ?? "正在读取系统启动项状态…")}">
+            <input data-setting="petPerception" data-perception-setting="launchAtStartup" type="checkbox" aria-label="开机自启动" ${launchAtStartupEnabled ? "checked" : ""} ${!launchAtStartupStatus?.supported || !launchAtStartupStatus.ok || launchAtStartupSaving ? "disabled" : ""} />
+            <span class="cute-switch__track"></span>
+          </label>`,
+        },
       ], "perception-card--stacked")}
-      <div class="perception-section-title">桌宠表现</div>
+      <div class="perception-section-title">互动与表现</div>
       ${renderPerceptionCard([
-        { icon: "location", iconColor: "orange", title: "位置与停靠", description: "小卡拉米停在哪里", value: "桌面右下角", onClick: "position" },
-        { icon: "move", iconColor: "blue", title: "移动与跟随", description: "是否允许移动和跟随", value: "允许移动", onClick: "movement" },
-        { icon: "status-light", iconColor: "yellow", title: "状态灯", description: "桌宠状态提示方式", value: petStatusLightMotionLabel(perception.statusLightMotion ?? "static"), onClick: "status-light" },
+        { icon: "bell", iconColor: "purple", title: "主动陪伴", value: perception.longTaskReplyEnabled ? "智能调节" : "暂不开启", onClick: "companion", control: renderPerceptionSelect("digestMode", [["on", "智能调节"], ["off", "暂不开启"]], perceptionDigestMode(settings), !perception.enabled, "主动陪伴") },
+        { icon: "target", iconColor: "green", title: "感知内容", value: perceptionAdvancedSourceLabel(perceptionSourceScope(settings)), control: renderPerceptionSelect("sourceScope", perceptionAdvancedSourceEntries(perceptionSourceScope(settings)), perceptionSourceScope(settings), !perception.enabled, "感知内容", ["custom"], PERCEPTION_SOURCE_SCOPE_COMPACT_LABELS) },
+        { icon: "interaction", iconColor: "blue", title: "互动表现", value: perceptionFeedbackModeLabel(perceptionFeedbackMode(settings)), control: renderPerceptionSelect("feedbackMode", [["full", "动作 + 气泡"], ["action", "仅动作"], ["bubble", "仅气泡"], ["silent", "静默"]], perceptionFeedbackMode(settings), !perception.enabled) },
+        { icon: "feedback", iconColor: "orange", title: "任务反馈", value: perceptionFeedbackModeLabel(perceptionFeedbackMode(settings)), control: renderPerceptionSelect("feedbackMode", [["full", "动作 + 气泡"], ["action", "仅动作"], ["bubble", "仅气泡"], ["silent", "静默"]], perceptionFeedbackMode(settings), !perception.enabled) },
+        { icon: "status-light", iconColor: "yellow", title: "状态灯", value: petStatusLightMotionLabel(perception.statusLightMotion ?? "static"), control: renderPerceptionSelect("statusLightMotion", [["static", "固定左上角"], ["orbit", "环绕桌宠"], ["square", "方形巡航"], ["wingman", "僚机跟随"]], perception.statusLightMotion ?? "static", !perception.enabled) },
+        { icon: "event", iconColor: "green", title: "任务完成提醒", value: perception.taskCompletionNotice ? "已开启" : "未开启", control: renderPerceptionSelect("taskCompletionNotice", [["on", "已开启"], ["off", "未开启"]], perception.taskCompletionNotice ? "on" : "off", !perception.enabled, "任务完成提醒") },
+        { icon: "event", iconColor: "blue", title: "监督机器人会话 Agent", value: perception.superviseBotAgents ? "已开启" : "未开启", control: `<label class="cute-switch" aria-label="监督机器人会话 Agent"><input data-setting="petPerception" data-perception-setting="superviseBotAgents" type="checkbox" ${perception.superviseBotAgents ? "checked" : ""} ${!perception.enabled ? "disabled" : ""} /><span class="cute-switch__track"></span></label>` },
       ], "perception-card--stacked")}
-      <button id="open-perception-advanced" class="perception-advanced-entry" type="button">
-        ${renderIconBadge("advanced", "purple")}
-        <span class="perception-item__copy"><strong>高级设置</strong><small>自定义更详细的感知规则与提醒方式</small></span>
-        <span class="perception-item__arrow" aria-hidden="true">&rsaquo;</span>
-      </button>
     </div>
   `;
 }
@@ -1782,107 +2016,50 @@ function renderPerceptionCapabilities(settings: PetSettings): string {
   `).join("");
 }
 
-function perceptionAdvancedSourceOptions(settings: PetSettings): string {
-  const sourceScope = perceptionSourceScope(settings);
-  const labels: Record<PerceptionSourceScope, string> = {
-    none: "暂不感知",
-    task: "任务",
-    "task-agent": "任务 + 应用状态",
-    "task-bot": "聊天 + 任务",
-    all: "聊天 / 任务 / 应用状态",
-    custom: "自定义来源",
-  };
-  return Object.entries(labels).map(([value, label]) => `<option value="${value}" ${sourceScope === value ? "selected" : ""}>${label}</option>`).join("");
+function perceptionAdvancedSourceEntries(scope: PerceptionSourceScope): Array<[PerceptionSourceScope, string]> {
+  const presets: Array<[PerceptionSourceScope, string]> = [
+    ["none", "暂不感知"],
+    ["task", "任务"],
+    ["task-agent", "任务 + 应用状态"],
+    ["task-bot", "聊天 + 任务"],
+    ["all", "聊天 / 任务 / 应用状态"],
+  ];
+  return scope === "custom" ? [["custom", "当前自定义组合（请选择一个预设替换）"], ...presets] : presets;
 }
 
-function renderPerceptionAdvancedItem(settings: PetSettings, props: PerceptionItemProps, sourceControl = false): string {
-  if (!sourceControl) return renderPerceptionItem(props);
-  return renderPerceptionItem({
-    ...props,
-    control: `<span class="perception-item__select-wrap"><select class="perception-advanced-select" data-setting="petPerception" data-perception-setting="sourceScope" aria-label="观察来源">${perceptionAdvancedSourceOptions(settings)}</select><span class="perception-item__arrow" aria-hidden="true">&rsaquo;</span></span>`,
-  });
+function perceptionAdvancedSourceLabel(scope: PerceptionSourceScope): string {
+  return perceptionAdvancedSourceEntries(scope).find(([value]) => value === scope)?.[1] ?? "当前自定义组合";
 }
 
-function renderPerceptionRuleSection(title: string, icon: IconBadgeName, color: SettingCardIconColor, items: string): string {
-  return `<section class="perception-rule-section"><div class="perception-rule-title">${renderIconBadge(icon, color)}<strong>${title}</strong></div><div class="perception-card perception-card--stacked">${items}</div></section>`;
-}
+const PERCEPTION_SOURCE_SCOPE_COMPACT_LABELS: Record<string, string> = {
+  none: "暂停感知",
+  task: "仅任务",
+  "task-agent": "任务+应用",
+  "task-bot": "聊天+任务",
+  all: "全部来源",
+  custom: "自定义",
+};
 
-function renderPetPerceptionAdvancedPage(settings: PetSettings): string {
-  const perception = settings.petPerception;
-  const feedbackMode = perceptionFeedbackMode(settings);
-  return `
-    <div class="settings-page settings-page--perception-advanced">
-      ${renderPerceptionPageHeading("高级设置", "自定义更详细的感知规则与提醒方式")}
-      <div class="perception-advanced-divider"></div>
-      ${renderPerceptionRuleSection("感知规则", "eye", "purple", [
-        renderPerceptionAdvancedItem(settings, { icon: "eye", iconColor: "purple", title: "观察来源", description: "选择小卡拉米可以观察的内容来源", value: "" }, true),
-        renderPerceptionItem({ icon: "filter", iconColor: "purple", title: "关键词过滤", description: "忽略包含指定关键词的内容", value: "未设置" }),
-        renderPerceptionItem({ icon: "sensitive", iconColor: "orange", title: "敏感内容处理", description: "遇到敏感内容时的处理方式", value: "智能处理" }),
-      ].join(""))}
-      ${renderPerceptionRuleSection("提醒规则", "frequency", "blue", [
-        renderPerceptionItem({ icon: "frequency", iconColor: "blue", title: "主动提醒频率", description: "小卡拉米主动找你的频率", value: perception.longTaskReplyEnabled ? "智能调节" : "暂不开启" }),
-        renderPerceptionItem({ icon: "event", iconColor: "green", title: "重要事件提醒", description: "哪些事件需要立即提醒你", value: perception.taskCompletionNotice ? "已开启" : "未开启" }),
-        renderPerceptionItem({ icon: "quiet", iconColor: "yellow", title: "安静时段", description: "在指定时间段内减少打扰", value: "未设置" }),
-      ].join(""))}
-      ${renderPerceptionRuleSection("反馈规则", "rule", "purple", [
-        renderPerceptionItem({ icon: "rule", iconColor: "purple", title: "提醒规则", description: "满足什么条件时发送陪伴提醒", value: "默认规则" }),
-        renderPerceptionItem({ icon: "content", iconColor: "blue", title: "反馈内容", description: "反馈中包含哪些信息", value: feedbackMode === "full" ? "进度 + 结果" : perceptionFeedbackModeLabel(feedbackMode) }),
-        renderPerceptionItem({ icon: "display", iconColor: "purple", title: "展示方式", description: "如何向你展示陪伴反馈", value: perception.bubbleFeedback ? "气泡通知" : "仅动作" }),
-      ].join(""))}
-      <aside class="perception-tip-card">
-        ${renderIconBadge("tip", "purple")}
-        <div><strong>小贴士</strong><p>高级设置适合有特殊需求的用户，建议优先使用默认设置，以获得最佳体验。</p></div>
-      </aside>
-    </div>
-  `;
-}
-
-function renderPerceptionSelect(setting: string, options: Array<[string, string]>, selected: string, disabled = false): string {
-  return `<select class="agent-select perception-detail-select" data-setting="petPerception" data-perception-setting="${escapeHtml(setting)}" aria-label="${escapeHtml(setting)}" ${disabled ? "disabled" : ""}>${options.map(([value, label]) => `<option value="${escapeHtml(value)}" ${selected === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select>`;
+function renderPerceptionSelect(setting: string, options: Array<[string, string]>, selected: string, disabled = false, ariaLabel = setting, disabledValues: string[] = [], compactLabels?: Record<string, string>): string {
+  return `<select class="agent-select perception-detail-select" data-setting="petPerception" data-perception-setting="${escapeHtml(setting)}" aria-label="${escapeHtml(ariaLabel)}" ${disabled ? "disabled" : ""}>${options.map(([value, label]) => `<option value="${escapeHtml(value)}" ${compactLabels?.[value] ? `data-display-label="${escapeHtml(compactLabels[value])}"` : ""} ${selected === value ? "selected" : ""} ${disabledValues.includes(value) ? "disabled" : ""}>${escapeHtml(label)}</option>`).join("")}</select>`;
 }
 
 function renderPerceptionDetailPage(settings: PetSettings): string {
   const perception = settings.petPerception;
   const disabled = !perception.enabled;
-  const detailMeta: Record<PerceptionDetail, { title: string; description: string; section: string }> = {
-    companion: { title: "主动陪伴", description: "设置小卡拉米什么时候主动找你", section: "提醒方式" },
-    interaction: { title: "互动表现", description: "设置小卡拉米如何回应你", section: "回应方式" },
-    "task-feedback": { title: "任务反馈", description: "设置任务完成后的反馈方式", section: "反馈方式" },
-    position: { title: "位置与停靠", description: "看看小卡拉米停在哪里", section: "停靠说明" },
-    movement: { title: "移动与跟随", description: "了解小卡拉米如何陪着你移动", section: "移动说明" },
-    "status-light": { title: "状态灯", description: "设置桌宠状态提示方式", section: "提示方式" },
+  const detailMeta: Record<PerceptionDetail, { title: string; section: string }> = {
+    companion: { title: "主动陪伴", section: "提醒方式" },
   };
   const meta = detailMeta[perceptionDetail];
   let body = "";
   if (perceptionDetail === "companion") {
     body = renderPerceptionCard([
-      { icon: "frequency", iconColor: "purple", title: "主动提醒频率", description: "小卡拉米主动找你的频率", value: perception.longTaskReplyEnabled ? "智能调节" : "暂不开启", control: renderPerceptionSelect("digestMode", [["on", "智能调节"], ["off", "暂不开启"]], perceptionDigestMode(settings), disabled) },
-      { icon: "event", iconColor: "green", title: "重要事件提醒", description: "重要任务完成时及时告诉你", value: perception.taskCompletionNotice ? "已开启" : "未开启", control: `<label class="perception-inline-switch"><input data-setting="petPerception" data-perception-setting="taskCompletionNotice" type="checkbox" ${perception.taskCompletionNotice ? "checked" : ""} ${disabled ? "disabled" : ""} /><span class="cute-switch__track"></span></label>` },
-    ], "perception-card--stacked");
-  } else if (perceptionDetail === "interaction" || perceptionDetail === "task-feedback") {
-    body = renderPerceptionCard([
-      { icon: "interaction", iconColor: "blue", title: perceptionDetail === "interaction" ? "互动表现" : "任务反馈", description: perceptionDetail === "interaction" ? "小卡拉米如何回应你" : "任务处理完成后如何回应", value: perceptionFeedbackModeLabel(perceptionFeedbackMode(settings)), control: renderPerceptionSelect("feedbackMode", [["full", "动作 + 气泡"], ["action", "仅动作"], ["bubble", "仅气泡"], ["silent", "静默"]], perceptionFeedbackMode(settings), disabled) },
-      { icon: "display", iconColor: "purple", title: "展示方式", description: "如何向你展示陪伴反馈", value: perception.bubbleFeedback ? "气泡通知" : "仅动作" },
-    ], "perception-card--stacked");
-  } else if (perceptionDetail === "status-light") {
-    const statusLight = perception.statusLightMotion ?? "static";
-    body = renderPerceptionCard([
-      { icon: "status-light", iconColor: "yellow", title: "状态灯模式", description: "选择状态灯停留和移动方式", value: petStatusLightMotionLabel(statusLight), control: renderPerceptionSelect("statusLightMotion", [["static", "固定左上角"], ["orbit", "环绕桌宠"], ["square", "方形巡航"], ["wingman", "僚机跟随"]], statusLight, disabled) },
-    ], "perception-card--stacked");
-  } else if (perceptionDetail === "position") {
-    body = renderPerceptionCard([
-      { icon: "location", iconColor: "orange", title: "当前停靠", description: "拖动桌宠窗口即可调整停靠位置", value: "跟随当前桌面位置" },
-      { icon: "personalization", iconColor: "purple", title: "陪伴时置顶", description: "让小卡拉米保持在其他窗口上方", value: settings.alwaysOnTop ? "已开启" : "未开启" },
-    ], "perception-card--stacked");
-  } else {
-    body = renderPerceptionCard([
-      { icon: "move", iconColor: "blue", title: "移动与跟随", description: "桌宠窗口支持拖动和自由停靠", value: "允许移动" },
-      { icon: "tip", iconColor: "purple", title: "小提示", description: "按住小卡拉米即可把它移动到喜欢的位置", value: "随时可调整" },
+      { icon: "frequency", iconColor: "purple", title: "主动提醒频率", value: perception.longTaskReplyEnabled ? "智能调节" : "暂不开启", control: renderPerceptionSelect("digestMode", [["on", "智能调节"], ["off", "暂不开启"]], perceptionDigestMode(settings), disabled) },
     ], "perception-card--stacked");
   }
   return `
     <div class="settings-page settings-page--perception-detail">
-      ${renderPerceptionPageHeading(meta.title, meta.description)}
+      ${renderPerceptionPageHeading(meta.title)}
       <div class="perception-section-title">${meta.section}</div>
       ${body}
     </div>
@@ -1890,11 +2067,19 @@ function renderPerceptionDetailPage(settings: PetSettings): string {
 }
 
 
+const petStyleSourceLabels = {
+  builtin: "内置风格",
+  public: "公开风格",
+  imported: "本机导入",
+  cloud: "云端风格",
+} satisfies Record<PetStyle["source"], string>;
+
 function renderPetStyleCard(style: PetStyle, settings: PetSettings): string {
   const isActive = settings.activePetStyleId === style.id;
   const isEditing = petStyleEditorId === style.id;
   const isRenaming = petStyleRenameId === style.id;
-  const sourceLabel = style.source === "builtin" ? "内置风格" : "本机导入";
+  const sourceLabel = petStyleSourceLabels[style.source];
+  const canEditStyle = !isPresetPetStyleSource(style.source);
   const nameMarkup = isRenaming
     ? '<input class="pet-style-card__name-input" data-pet-style-name-input="' + escapeHtml(style.id) + '" value="' + escapeHtml(style.name) + '" maxlength="32" aria-label="风格名称" />'
     : '<strong>' + escapeHtml(style.name) + '</strong>';
@@ -1903,17 +2088,17 @@ function renderPetStyleCard(style: PetStyle, settings: PetSettings): string {
     isRenaming
       ? '  <div class="pet-style-card__select pet-style-card__select--renaming">'
       : '  <button class="pet-style-card__select" type="button" data-edit-pet-style="' + escapeHtml(style.id) + '">',
-    '    <span class="pet-style-card__icon" aria-hidden="true">' + (style.source === "builtin" ? 'P' : '✦') + '</span>',
+    '    <span class="pet-style-card__icon" aria-hidden="true">' + (canEditStyle ? '✦' : 'P') + '</span>',
     '    <span class="pet-style-card__copy">' + nameMarkup + '<small>' + sourceLabel + ' · ' + petStyleStateCount(style) + ' 个状态</small></span>',
     isRenaming ? '  </div>' : '  </button>',
     '  <div class="pet-style-card__actions">',
     isActive ? '<span class="pet-style-card__active">使用中</span>' : '<button class="settings-secondary settings-secondary--compact pet-style-card__apply" type="button" data-apply-pet-style="' + escapeHtml(style.id) + '">应用</button>',
-    style.source === "imported"
+    canEditStyle
       ? isRenaming
         ? '<button class="settings-secondary settings-secondary--compact" type="button" data-confirm-rename-pet-style="' + escapeHtml(style.id) + '">保存</button><button class="pet-style-card__remove" type="button" data-cancel-rename-pet-style="' + escapeHtml(style.id) + '" aria-label="取消改名">×</button>'
         : '<button class="settings-secondary settings-secondary--compact" type="button" data-rename-pet-style="' + escapeHtml(style.id) + '">改名</button>'
       : '',
-    style.source === "imported" ? '<button class="pet-style-card__remove" type="button" data-remove-pet-style="' + escapeHtml(style.id) + '" aria-label="删除 ' + escapeHtml(style.name) + '" title="删除风格">×</button>' : '',
+    canEditStyle ? '<button class="pet-style-card__remove" type="button" data-remove-pet-style="' + escapeHtml(style.id) + '" aria-label="删除 ' + escapeHtml(style.name) + '" title="删除风格">×</button>' : '',
     '  </div>',
     '</article>',
   ].join("");
@@ -1921,37 +2106,45 @@ function renderPetStyleCard(style: PetStyle, settings: PetSettings): string {
 
 function renderPetStyleStateCard(style: PetStyle, meta: { id: PetState; name: string }): string {
   const configured = isPetStyleStateConfigured(style, meta.id);
+  const isPreset = isPresetPetStyleSource(style.source) || isProtectedPetStyle(style.id);
   const actionLabel = !configured ? "导入" : "替换";
   return [
     '<article class="pet-style-state-card ' + (configured ? 'is-configured' : '') + '">',
     '  <span class="pet-style-state-card__mark" aria-hidden="true">' + meta.name.slice(0, 1) + '</span>',
     '  <span class="pet-style-state-card__copy"><strong>' + meta.name + '</strong></span>',
-    '  <span class="pet-style-state-card__status">' + (style.source === "builtin" ? '内置状态' : configured ? '已配置' : '待配置') + '</span>',
-    style.source === "builtin"
-      ? '<span class="pet-style-state-card__hint">默认视频</span>'
+    '  <span class="pet-style-state-card__status">' + (isPreset ? '预设状态' : configured ? '已配置' : '待配置') + '</span>',
+    isPreset
+      ? ''
       : '<button class="settings-secondary settings-secondary--compact" type="button" data-import-pet-style-state="' + escapeHtml(style.id) + '" data-pet-style-state="' + meta.id + '" ' + (importingPetStyle ? 'disabled' : '') + '>' + (importingPetStyle ? '处理中…' : actionLabel) + '</button>',
     '</article>',
   ].join("");
 }
 
-function renderCustomPetStyleStateCard(style: PetStyle, state: { id: string; name: string; fileName: string }): string {
+function renderCustomPetStyleStateCard(style: PetStyle, state: NonNullable<PetStyle["customStates"]>[number]): string {
   return [
     '<article class="pet-style-state-card pet-style-state-card--custom is-configured">',
     '  <span class="pet-style-state-card__mark" aria-hidden="true">✦</span>',
-    '  <span class="pet-style-state-card__copy"><strong>' + escapeHtml(state.name) + '</strong><small>自定义状态 · ' + escapeHtml(state.fileName) + '</small></span>',
-    '  <span class="pet-style-state-card__status">已添加</span>',
-    '  <button class="pet-style-card__remove" type="button" data-remove-custom-pet-state="' + escapeHtml(style.id) + '" data-pet-style-custom-state="' + escapeHtml(state.id) + '" aria-label="删除 ' + escapeHtml(state.name) + '">×</button>',
+    '  <span class="pet-style-state-card__copy"><strong>' + escapeHtml(state.name) + '</strong>' + (state.builtin ? '' : '<small>自定义状态 · ' + escapeHtml(state.fileName) + '</small>') + '</span>',
+    '  <span class="pet-style-state-card__status">' + (state.builtin ? '预设状态' : '已添加') + '</span>',
+    state.builtin ? '' : '  <button class="pet-style-card__remove" type="button" data-remove-custom-pet-state="' + escapeHtml(style.id) + '" data-pet-style-custom-state="' + escapeHtml(state.id) + '" aria-label="删除 ' + escapeHtml(state.name) + '">×</button>',
     '</article>',
   ].join("");
 }
 
 function renderCustomPetStateForm(): string {
   if (!customStateFormOpen) return "";
+  const style = draftSettings?.petStyles.find((item) => item.id === petStyleEditorId);
+  const existingNames = new Set((style?.customStates ?? []).map((state) => state.name.toLocaleLowerCase()));
+  const availablePresets = PET_STYLE_STATE_PRESETS
+    .slice(PET_STYLE_STATE_META.length)
+    .filter((preset) => !existingNames.has(preset.name.toLocaleLowerCase()));
   return [
     '<div class="pet-style-custom-state-form" role="group" aria-label="添加自定义宠物状态">',
     '  <label class="pet-style-custom-state-form__field">',
-    '    <span>状态名称</span>',
-    '    <input id="custom-pet-state-name" type="text" maxlength="24" autocomplete="off" />',
+    '    <span>状态名称（可选常用预设）</span>',
+    '    <input id="custom-pet-state-name" list="pet-style-state-presets" type="text" maxlength="24" autocomplete="off" placeholder="选择预设或输入名称" />',
+    '    <datalist id="pet-style-state-presets">' + availablePresets.map((preset) => '<option value="' + escapeHtml(preset.name) + '"></option>').join("") + '</datalist>',
+    '    <small>选择或填写名称后，选择对应视频；状态加入现有播放循环。</small>',
     '  </label>',
     '  <div class="pet-style-custom-state-form__actions">',
     '    <button id="cancel-custom-pet-state" class="settings-secondary settings-secondary--compact" type="button">取消</button>',
@@ -1962,30 +2155,858 @@ function renderCustomPetStateForm(): string {
 }
 
 function renderPetStyleFeedback(): string {
-  if (!petStyleMessage) return '<p id="pet-style-feedback" class="pet-style-settings__message" hidden aria-live="polite"></p>';
+  if (petStyleWorkspaceView !== "styles" || !petStyleMessage) return '<p id="pet-style-feedback" class="pet-style-settings__message" hidden aria-live="polite"></p>';
   return `<p id="pet-style-feedback" class="pet-style-settings__message is-${petStyleMessageTone}" role="status" aria-live="polite">${escapeHtml(petStyleMessage)}</p>`;
 }
 
-function renderPetStylePageBody(settings: PetSettings): string {
+async function loadPetStoreEntitlements(): Promise<void> {
+  try {
+    const snapshot = await api.petStore.entitlements();
+    petStoreEntitlements = snapshot.entitlements;
+    petStoreOnlineEntitlements = snapshot.onlineEntitlements ?? [];
+  } catch {
+    petStoreEntitlements = [];
+    petStoreOnlineEntitlements = [];
+  }
+  petStoreEntitlementsLoaded = true;
+  updatePetStoreEntitlementsView();
+}
+
+async function loadPetStoreCatalog(): Promise<void> {
+  try {
+    const snapshot = await api.petStore.catalog();
+    petStoreCatalogItems = snapshot.items;
+    petStoreCatalogServiceStatus = snapshot.serviceStatus ?? snapshot.status;
+  } catch {
+    petStoreCatalogItems = [];
+    petStoreCatalogServiceStatus = "unavailable";
+  }
+  petStoreCatalogLoaded = true;
+}
+
+async function loadPetStoreClientStatus(): Promise<void> {
+  try {
+    petStoreClientSnapshot = await api.petStore.status();
+  } catch {
+    petStoreClientSnapshot = { configured: false, authenticated: false, status: "not-configured" };
+  }
+}
+
+async function loadPetStoreOrders(): Promise<void> {
+  try {
+    const snapshot = await api.petStore.orders();
+    petStoreOrderHistory = snapshot.orders;
+    petStoreHiddenRecentOrderIds = new Set(snapshot.hiddenRecentOrderIds);
+    petStoreOrdersServiceStatus = snapshot.serviceStatus ?? snapshot.status;
+  } catch {
+    petStoreOrderHistory = [];
+    petStoreHiddenRecentOrderIds.clear();
+    petStoreOrdersServiceStatus = "unavailable";
+  }
+}
+
+async function refreshPetStoreData(): Promise<void> {
+  await Promise.all([loadPetStoreClientStatus(), loadPetStoreCatalog(), loadPetStoreEntitlements(), loadPetStoreOrders()]);
+  if (petStoreCatalogServiceStatus === "authentication-required" && petStoreClientSnapshot?.authenticated) {
+    await loadPetStoreClientStatus();
+  }
+  if (!petStoreClientSnapshot?.authenticated) {
+    petStoreOrderHistory = [];
+    petStoreHiddenRecentOrderIds.clear();
+    petStoreSelectedRecentOrderIds.clear();
+    petStoreRecentRemovalMessage = "";
+    petStoreOrderDetailsOpen = false;
+    petStoreOrdersServiceStatus = petStoreClientSnapshot?.status === "not-configured" ? "not-configured" : "authentication-required";
+    petStoreOnlineEntitlements = [];
+    petStoreCurrentOrder = null;
+    petStoreOrderQrDataUrl = "";
+    petStoreOrderQrExpiresAt = "";
+    schedulePetStoreOrderPolling();
+    return;
+  }
+  const selectedOrder = petStoreOrderHistory.find((order) => order.orderId === petStoreCurrentOrder?.orderId);
+  if (selectedOrder) {
+    petStoreCurrentOrder = selectedOrder.buyerConfirmed === undefined && petStoreCurrentOrder?.buyerConfirmed === true
+      ? { ...selectedOrder, buyerConfirmed: true }
+      : selectedOrder;
+  } else {
+    petStoreCurrentOrder = petStoreOrderHistory.find((order) => order.status === "pending-payment")
+      ?? petStoreOrderHistory.find((order) => order.status === "paid")
+      ?? petStoreOrderHistory[0] ?? null;
+    petStoreOrderQrDataUrl = "";
+    petStoreOrderQrExpiresAt = "";
+    petStoreOrderInstalled = false;
+  }
+  schedulePetStoreOrderPolling();
+}
+
+async function retryPetStoreData(): Promise<void> {
+  if (petStoreOrderBusy) return;
+  await refreshPetStoreData();
+  updatePetStoreView();
+  if (!petStoreCurrentOrder || (petStoreCurrentOrder.status !== "pending-payment" && !petStoreOrderDetailsOpen)) return;
+  await refreshPetStoreOrder();
+  const order = petStoreCurrentOrder;
+  if (order?.status === "pending-payment" && !order.buyerConfirmed
+    && (!petStoreOrderQrDataUrl || Date.parse(petStoreOrderQrExpiresAt) <= Date.now())) {
+    await restorePetStorePaymentPresentation(order.orderId);
+  }
+}
+
+function stopPetStoreWechatLoginPolling(): void {
+  if (petStoreWechatLoginTimer !== null) {
+    window.clearTimeout(petStoreWechatLoginTimer);
+    petStoreWechatLoginTimer = null;
+  }
+}
+
+function schedulePetStoreWechatLoginPolling(): void {
+  stopPetStoreWechatLoginPolling();
+  if (!petStoreWechatLogin) return;
+  petStoreWechatLoginTimer = window.setTimeout(() => { void pollPetStoreWechatLogin(); }, 2_500);
+}
+
+/** One poll of the desktop sign-in ticket; the phone's confirmation arrives here. */
+async function pollPetStoreWechatLogin(): Promise<void> {
+  const pending = petStoreWechatLogin;
+  petStoreWechatLoginTimer = null;
+  if (!pending) return;
+  if (Date.parse(pending.expiresAt) <= Date.now()) {
+    petStoreWechatLogin = null;
+    petStoreWechatLoginMessage = "小程序码已过期，请重新获取。";
+    petStoreWechatLoginTone = "error";
+    updatePetStoreAccountView();
+    return;
+  }
+  try {
+    const result = await api.petStore.wechatLoginStatus(pending.ticket);
+    if (result.ok && result.status === "confirmed") {
+      petStoreWechatLogin = null;
+      petStoreWechatLoginMessage = "";
+      petStoreAccountMessage = result.detail;
+      petStoreAccountMessageTone = "success";
+      petStoreCurrentOrder = null;
+      await refreshPetStoreData();
+      updatePetStoreView();
+      return;
+    }
+    if (!result.ok) {
+      petStoreWechatLogin = null;
+      petStoreWechatLoginMessage = result.detail;
+      petStoreWechatLoginTone = "error";
+      updatePetStoreAccountView();
+      return;
+    }
+  } catch { /* transient network hiccup: keep polling until the ticket expires */ }
+  schedulePetStoreWechatLoginPolling();
+}
+
+async function startPetStoreWechatLogin(): Promise<void> {
+  if (petStoreWechatLoginBusy) return;
+  petStoreWechatLoginBusy = true;
+  petStoreWechatLoginMessage = "";
+  updatePetStoreAccountView();
+  try {
+    const result = await api.petStore.wechatLoginStart();
+    if (result.ok && /^data:image\/png;base64,/.test(result.qrDataUrl)) {
+      petStoreWechatLogin = { ticket: result.ticket, qrDataUrl: result.qrDataUrl, expiresAt: result.expiresAt };
+    } else {
+      petStoreWechatLogin = null;
+      petStoreWechatLoginMessage = result.ok ? "二维码无效，请重新获取。" : result.detail;
+      petStoreWechatLoginTone = "error";
+    }
+  } catch {
+    petStoreWechatLogin = null;
+    petStoreWechatLoginMessage = "无法获取微信登录小程序码，请检查网络后重试。";
+    petStoreWechatLoginTone = "error";
+  } finally {
+    petStoreWechatLoginBusy = false;
+    updatePetStoreAccountView();
+    schedulePetStoreWechatLoginPolling();
+  }
+}
+
+async function logoutPetStoreAccount(): Promise<void> {
+  if (petStoreAccountBusy || petStoreOrderBusy) return;
+  petStoreAccountBusy = true;
+  updatePetStoreAccountView();
+  try {
+    const result = await api.petStore.logout();
+    petStoreAccountMessage = result.detail;
+    petStoreAccountMessageTone = result.ok ? "success" : "error";
+  } catch {
+    petStoreAccountMessage = "本机已退出登录，服务器撤销状态尚未确认。";
+    petStoreAccountMessageTone = "error";
+  } finally {
+    petStoreAccountBusy = false;
+    petStoreCurrentOrder = null;
+    petStoreWechatLogin = null;
+    petStoreWechatLoginMessage = "";
+    stopPetStoreWechatLoginPolling();
+    petStoreOrderQrDataUrl = "";
+    petStoreOrderInstalled = false;
+    petStoreOrderMessage = "";
+    await refreshPetStoreData();
+    updatePetStoreAccountView();
+    updatePetStoreProductsView();
+    updatePetStoreOrderView();
+    updatePetStoreView();
+  }
+}
+
+async function createPetStoreOrder(itemId: string): Promise<void> {
+  if (petStoreOrderBusy || petStoreAccountBusy || hasActivePetStoreEntitlement(itemId)) return;
+  petStoreOrderBusy = true;
+  petStoreOrderDetailsOpen = true;
+  petStoreOrderMessage = "";
+  petStoreOrderMessageTone = "info";
+  updatePetStoreProductsView();
+  updatePetStoreOrderView();
+  try {
+    const result = await api.petStore.createOrder(itemId);
+    if (!result.ok) {
+      petStoreOrderMessage = result.detail;
+      petStoreOrderMessageTone = "error";
+      if (result.status === "authentication-required" || result.status === "session-expired") await refreshPetStoreData();
+    } else {
+      petStoreCurrentOrder = result.order;
+      petStoreOrderQrDataUrl = result.paymentQrDataUrl ?? "";
+      petStoreOrderQrExpiresAt = result.paymentExpiresAt ?? "";
+      petStoreOrderPaymentMode = result.paymentMode ?? "wechat-native";
+      petStoreOrderInstalled = false;
+      petStoreOrderMessage = result.recoveredExisting ? "已恢复已有订单状态。" : "订单已创建。";
+      petStoreOrderMessageTone = "success";
+      await loadPetStoreOrders();
+      await loadPetStoreEntitlements();
+      schedulePetStoreOrderPolling();
+    }
+  } catch {
+    petStoreOrderMessage = "无法创建订单，请检查网络后重试。";
+    petStoreOrderMessageTone = "error";
+  } finally {
+    petStoreOrderBusy = false;
+    updatePetStoreAccountView();
+    updatePetStoreProductsView();
+    updatePetStoreOrderView();
+  }
+}
+
+async function refreshPetStoreOrder(): Promise<void> {
+  if (petStoreOrderBusy || petStoreAccountBusy || !petStoreCurrentOrder) return;
+  petStoreOrderBusy = true;
+  petStoreOrderMessage = "";
+  petStoreOrderMessageTone = "info";
+  updatePetStoreOrderView();
+  try {
+    const result = await api.petStore.order(petStoreCurrentOrder.orderId);
+    if (!result.ok) {
+      petStoreOrderMessage = result.detail;
+      petStoreOrderMessageTone = "error";
+      if (result.status === "authentication-required" || result.status === "session-expired") await refreshPetStoreData();
+    } else {
+      petStoreCurrentOrder = result.order;
+      petStoreOrderMessage = "订单状态已更新。";
+      petStoreOrderMessageTone = "success";
+      if (result.order.status !== "pending-payment" || result.order.buyerConfirmed) {
+        petStoreOrderQrDataUrl = "";
+        petStoreOrderQrExpiresAt = "";
+      }
+      await loadPetStoreOrders();
+      await loadPetStoreEntitlements();
+      schedulePetStoreOrderPolling();
+    }
+  } catch {
+    petStoreOrderMessage = "无法查询订单，请稍后重试。";
+    petStoreOrderMessageTone = "error";
+  } finally {
+    petStoreOrderBusy = false;
+    updatePetStoreAccountView();
+    updatePetStoreProductsView();
+    updatePetStoreOrderView();
+  }
+}
+
+function schedulePetStoreOrderPolling(): void {
+  if (petStoreCurrentOrder?.status !== "pending-payment") {
+    if (petStoreOrderPollingTimer !== null) window.clearInterval(petStoreOrderPollingTimer);
+    petStoreOrderPollingTimer = null;
+    return;
+  }
+  if (petStoreOrderPollingTimer !== null) return;
+  petStoreOrderPollingTimer = window.setInterval(() => {
+    if (currentPage === "pet-styles" && petStyleWorkspaceView === "store" && petStoreCurrentOrder?.status === "pending-payment") {
+      void refreshPetStoreOrder();
+    }
+  }, 10_000);
+}
+
+async function restorePetStorePaymentPresentation(orderId: string): Promise<void> {
+  if (petStoreOrderBusy || petStoreAccountBusy || !petStoreCurrentOrder || petStoreCurrentOrder.orderId !== orderId
+    || petStoreCurrentOrder.status !== "pending-payment" || petStoreCurrentOrder.buyerConfirmed) return;
+  petStoreOrderBusy = true;
+  petStoreOrderMessage = "正在读取付款码…";
+  petStoreOrderMessageTone = "info";
+  updatePetStoreOrderView();
+  try {
+    const result = await api.petStore.paymentPresentation(orderId);
+    if (!result.ok) {
+      petStoreOrderMessage = result.detail;
+      petStoreOrderMessageTone = result.status === "order-updated" ? "info" : "error";
+      if (result.status === "order-updated") {
+        petStoreCurrentOrder = result.order;
+        petStoreOrderQrDataUrl = "";
+        petStoreOrderQrExpiresAt = "";
+        petStoreOrderInstalled = false;
+        await loadPetStoreOrders();
+        await loadPetStoreEntitlements();
+      }
+    } else {
+      petStoreOrderQrDataUrl = result.paymentQrDataUrl;
+      petStoreOrderQrExpiresAt = result.paymentExpiresAt;
+      petStoreOrderPaymentMode = result.paymentMode;
+      petStoreOrderMessage = "付款码已恢复。";
+      petStoreOrderMessageTone = "success";
+    }
+  } catch {
+    petStoreOrderMessage = "无法读取付款码，请稍后重试。";
+    petStoreOrderMessageTone = "error";
+  } finally {
+    petStoreOrderBusy = false;
+    schedulePetStoreOrderPolling();
+    updatePetStoreProductsView();
+    updatePetStoreOrderView();
+  }
+}
+
+async function selectPetStoreOrder(orderId: string): Promise<void> {
+  if (petStoreOrderBusy || petStoreAccountBusy) return;
+  const selected = petStoreOrderHistory.find((order) => order.orderId === orderId);
+  if (!selected) return;
+  petStoreOrderDetailsOpen = true;
+  if (petStoreCurrentOrder?.orderId !== orderId) {
+    petStoreCurrentOrder = selected;
+    petStoreOrderQrDataUrl = "";
+    petStoreOrderQrExpiresAt = "";
+    petStoreOrderInstalled = false;
+  }
+  petStoreOrderMessage = "";
+  updatePetStoreOrderView();
+  contentControl.querySelector<HTMLElement>("#pet-store-order-title")?.focus();
+  await refreshPetStoreOrder();
+  schedulePetStoreOrderPolling();
+  if (petStoreCurrentOrder?.status === "pending-payment" && !petStoreCurrentOrder.buyerConfirmed && !petStoreOrderQrDataUrl) {
+    await restorePetStorePaymentPresentation(petStoreCurrentOrder.orderId);
+  }
+}
+
+async function downloadAndInstallPetStoreOrder(): Promise<void> {
+  if (petStoreOrderBusy || petStoreAccountBusy || !petStoreCurrentOrder) return;
+  petStoreOrderBusy = true;
+  petStoreOrderMessage = "正在验证商品并安装…";
+  petStoreOrderMessageTone = "info";
+  updatePetStoreOrderView();
+  try {
+    const result = await api.petStore.downloadAndInstall(petStoreCurrentOrder.orderId);
+    petStoreOrderMessage = result.detail;
+    petStoreOrderMessageTone = result.ok ? "success" : "error";
+    if (!result.ok && (result.status === "authentication-required" || result.status === "session-expired"
+      || result.status === "entitlement-not-active" || result.status === "refund-review")) await refreshPetStoreData();
+    if (result.ok) {
+      await loadPetStoreEntitlements();
+      petStoreOrderInstalled = true;
+      if (currentPage === "pet-styles" && petStyleWorkspaceView === "store") {
+        applyPetStyleActionResult(result);
+        petStyleWorkspaceView = "styles";
+        petStyleMessage = result.detail;
+        petStyleMessageTone = "success";
+        updatePetStyleView();
+        updateSaveStateView();
+      }
+    }
+  } catch {
+    petStoreOrderMessage = "下载或安装未完成，请稍后重试。";
+    petStoreOrderMessageTone = "error";
+  } finally {
+    petStoreOrderBusy = false;
+    updatePetStoreAccountView();
+    updatePetStoreOrderView();
+    updatePetStoreProductsView();
+  }
+}
+
+function hasActivePetStoreEntitlement(itemId: string): boolean {
+  return petStoreOnlineEntitlements.some((item) => item.itemId === itemId && item.status === "active"
+    && (!item.expiresAt || Date.parse(item.expiresAt) > Date.now()));
+}
+
+async function redeemPetStoreCode(): Promise<void> {
+  if (petStoreRedeeming) return;
+  const code = petStoreRedeemCode.trim();
+  if (!code) {
+    petStoreMessageTone = "error";
+    petStoreMessage = "请先粘贴激活码。";
+    updatePetStoreView();
+    return;
+  }
+  // Busy flag first, then render, then clear it in finally - the region is never left
+  // showing an enabled button for an in-flight redemption.
+  petStoreRedeeming = true;
+  petStoreMessage = "";
+  updatePetStoreView();
+  try {
+    const result = await api.petStore.redeem(code);
+    petStoreMessageTone = result.ok ? "success" : "error";
+    petStoreMessage = result.detail;
+    if (result.ok) petStoreRedeemCode = "";
+  } catch {
+    petStoreMessageTone = "error";
+    petStoreMessage = "兑换失败，请稍后再试。";
+  } finally {
+    petStoreRedeeming = false;
+    try {
+      await loadPetStoreEntitlements();
+    } finally {
+      updatePetStoreView();
+    }
+  }
+}
+
+/**
+ * Redeems a code and installs the style bundle it unlocks.
+ *
+ * Main owns the file picker and never returns the bundle's path or bytes, so this stays a
+ * two-field call: the pasted code and the result. A canceled picker is reported as such rather
+ * than as an error, so closing the dialog does not read like a rejected code.
+ */
+async function installPetStoreBundle(): Promise<void> {
+  if (petStoreInstalling) return;
+  const code = petStoreRedeemCode.trim();
+  if (!code) {
+    petStoreMessageTone = "error";
+    petStoreMessage = "请先粘贴激活码，再选择风格包。";
+    updatePetStoreView();
+    return;
+  }
+  petStoreInstalling = true;
+  petStoreMessage = "";
+  updatePetStoreView();
+  try {
+    const result = await api.petStore.installBundle(code);
+    petStoreMessageTone = result.ok ? "success" : result.status === "canceled" ? "info" : "error";
+    petStoreMessage = result.detail;
+    if (result.ok) {
+      petStoreRedeemCode = "";
+      // The install registered a style, so the styles list is stale as well. Reuse the importer's
+      // helper and land the user on the new style instead of leaving them in the store tab; the
+      // store region alone cannot repaint a style list it does not own.
+      applyPetStyleActionResult(result);
+      installedStylePending = true;
+      petStyleWorkspaceView = "styles";
+    }
+  } catch {
+    petStoreMessageTone = "error";
+    petStoreMessage = "风格包安装失败，请稍后再试。";
+  } finally {
+    petStoreInstalling = false;
+    try {
+      await loadPetStoreEntitlements();
+    } finally {
+      if (installedStylePending) {
+        installedStylePending = false;
+        updatePetStyleView();
+        updateSaveStateView();
+      } else {
+        updatePetStoreView();
+      }
+    }
+  }
+}
+
+function renderPetStoreEntitlements(): string {
+  if (petStoreEntitlements.length === 0) {
+    return '<p class="pet-store-entitlements__empty">暂无商品权益。</p>';
+  }
+  return [
+    '<ul class="pet-store-entitlements__list">',
+    ...petStoreEntitlements.map((entitlement) => {
+      const term = entitlement.status === "revoked"
+        ? "授权已撤销"
+        : entitlement.status === "expired"
+          ? "已过期"
+          : entitlement.expiresAt
+            ? `限时 · 至 ${escapeHtml(entitlement.expiresAt.slice(0, 10))}`
+            : "永久";
+      const name = petStoreCatalogItems.find((item) => item.itemId === entitlement.itemId)?.name ?? entitlement.itemId;
+      const source = petStoreOnlineEntitlements.some((item) => item.entitlementId === entitlement.entitlementId) ? "商店账号" : "离线激活码";
+      return `<li class="pet-store-entitlements__item"><strong>${escapeHtml(name)}</strong><span>${source} · ${term}</span></li>`;
+    }),
+    '</ul>',
+  ].join("");
+}
+
+function petStoreAccountStatusText(): string {
+  if (!petStoreClientSnapshot) return "正在读取商店状态…";
+  switch (petStoreClientSnapshot.status) {
+    case "not-configured": return "线上商店暂不可用。";
+    case "invalid-configuration": return "线上商店暂不可用。";
+    case "authentication-required": return "扫码后在微信中确认。";
+    case "session-expired": return "登录已过期，请重新登录。";
+    case "encryption-unavailable": return "当前设备无法安全保存登录状态。";
+    case "ready": return "账号已连接。";
+  }
+}
+
+const petStoreIcons = {
+  wechat: '<path fill="currentColor" stroke="none" d="M9 3a7 7 0 0 0-7 7c0 2 1 3.4 2.3 4.6L3.6 18l3.2-1.7a8 8 0 0 0 2.7.5c-1-1.2-1.5-2.5-1.5-4 0-3.4 3.3-6.1 7.3-6.1.2 0 .4 0 .6.1A7.2 7.2 0 0 0 9 3Zm7 5a6 6 0 0 0-6 5.7 6 6 0 0 0 6 5.6 7 7 0 0 0 2.4-.4l2.8 1.5-.5-2.9a5.4 5.4 0 0 0 1.3-3.8A6 6 0 0 0 16 8Z"/><path stroke="white" d="M6.5 8.6h.1m4.3 0h.1m3 4.2h.1m3.7 0h.1"/>',
+  orders: '<rect x="5" y="5" width="14" height="16" rx="2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 11h6m-6 4h4"/>',
+  redeem: '<path d="M3 6h18v4a2 2 0 1 0 0 4v4H3v-4a2 2 0 1 0 0-4V6Zm8 2v2m0 4v2m4-4h2"/>',
+  logout: '<path d="M10 5H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h5m3-11 4 4-4 4m-5-4h9"/>',
+  arrow: '<path d="m9 6 6 6-6 6"/>',
+};
+
+function petStoreIcon(icon: keyof typeof petStoreIcons): string {
+  return `<svg class="pet-store-icon is-${icon}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${petStoreIcons[icon]}</svg>`;
+}
+
+function renderPetStoreAccountRegion(): string {
+  if (!petStoreClientSnapshot?.configured) {
+    return `<section class="settings-surface-card pet-store-account"><p class="pet-store-note" role="status">${petStoreAccountStatusText()}</p></section>`;
+  }
+  if (petStoreClientSnapshot.authenticated) {
+    return [
+      '<section class="settings-surface-card pet-store-account" aria-label="微信账号">',
+      '<div class="pet-store-account__summary">',
+      petStoreIcon("wechat"),
+      `<div class="pet-store-account__identity"><strong>微信账号</strong> <span>${escapeHtml(petStoreClientSnapshot.accountName ?? "已登录")}</span>${petStoreClientSnapshot.sessionExpiresAt ? `<small>有效期至 ${escapeHtml(new Date(petStoreClientSnapshot.sessionExpiresAt).toLocaleString())}</small>` : ""}</div>`,
+      `<button id="pet-store-logout" type="button" class="settings-secondary settings-secondary--compact"${petStoreAccountBusy || petStoreOrderBusy ? " disabled" : ""}>${petStoreIcon("logout")}${petStoreAccountBusy ? "处理中…" : "退出登录"}</button>`,
+      '</div>',
+      petStoreAccountMessage ? `<p class="pet-store-account__message is-${petStoreAccountMessageTone}" role="status">${escapeHtml(petStoreAccountMessage)}</p>` : "",
+      '</section>',
+    ].join("\n");
+  }
+  const loginDisabled = petStoreClientSnapshot.status === "encryption-unavailable";
+  const wechatBlock = petStoreWechatLogin
+    ? [
+      '<div class="pet-store-wechat">',
+      `<img src="${escapeHtml(petStoreWechatLogin.qrDataUrl)}" alt="微信登录小程序码" />`,
+      '<small>扫码后在微信中确认。二维码 5 分钟内有效。</small>',
+      '</div>',
+    ].join("\n")
+    : "";
+  return [
+    '<section class="settings-surface-card pet-store-account" aria-label="微信登录">',
+    '<div class="pet-store-account__summary">',
+    `${petStoreIcon("wechat")}<strong class="pet-store-account__identity">微信登录</strong>`,
+    `<button id="pet-store-wechat-login" type="button" class="settings-secondary settings-secondary--compact pet-store-primary"${petStoreWechatLoginBusy || loginDisabled ? " disabled" : ""}>${petStoreWechatLoginBusy ? "处理中…" : petStoreWechatLogin ? "重新获取二维码" : "获取二维码"}</button>`,
+    '</div>',
+    !petStoreWechatLogin || petStoreWechatLoginMessage
+      ? `<p class="pet-store-note is-${petStoreWechatLoginMessage ? petStoreWechatLoginTone : petStoreAccountMessageTone}" role="status">${escapeHtml(petStoreWechatLoginMessage || petStoreAccountMessage || petStoreAccountStatusText())}</p>`
+      : "",
+    wechatBlock,
+    '</section>',
+  ].join("\n");
+}
+
+function petStoreOrderStatusText(status: PetStoreOrderSummary["status"]): string {
+  switch (status) {
+    case "pending-payment": return "等待付款";
+    case "paid": return "已付款";
+    case "payment-failed": return "付款失败";
+    case "closed": return "已关闭";
+    // The desktop store sells non-refundable virtual goods and has no refund action.
+    // These provider-side states stay readable but deliberately carry no refund wording.
+    case "refund-pending": return "暂不可用";
+    case "refund-review": return "暂不可用，下载已关闭";
+    case "access-revoked": return "已失效";
+    case "refunded": return "已失效";
+  }
+}
+
+function visibleRecentPetStoreOrders(): PetStoreOrderSummary[] {
+  return petStoreOrderHistory.filter((order) => !petStoreHiddenRecentOrderIds.has(order.orderId));
+}
+
+function renderPetStoreOrderHistory(): string {
+  if (!petStoreClientSnapshot?.authenticated) return "";
+  const orders = visibleRecentPetStoreOrders();
+  const hasRemovableOrders = orders.some((order) => order.status !== "pending-payment");
+  const hasSelection = orders.some((order) => order.status !== "pending-payment" && petStoreSelectedRecentOrderIds.has(order.orderId));
+  const rows = orders.map((order) => {
+    const name = petStoreCatalogItems.find((item) => item.itemId === order.itemId)?.name ?? order.itemId;
+    const id = escapeHtml(order.orderId);
+    const date = escapeHtml(new Date(order.createdAt).toLocaleString());
+    const checkbox = order.status === "pending-payment"
+      ? ""
+      : `<input id="store-recent-order-${id}" type="checkbox" data-select-recent-order="${id}" aria-label="选择 ${escapeHtml(name)} ${date}"${petStoreSelectedRecentOrderIds.has(order.orderId) ? " checked" : ""}${petStoreRecentRemovalBusy ? " disabled" : ""} />`;
+    return `<li>${checkbox}<button type="button" data-store-order="${id}"><span>${escapeHtml(name)} · ${petStoreOrderStatusText(order.status)}</span><small>¥${(order.amountMinor / 100).toFixed(2)} · ${date}</small></button></li>`;
+  });
+  const empty = petStoreOrdersServiceStatus === "unavailable"
+    ? '<p class="pet-store-note">暂时无法读取订单。</p><button id="pet-store-orders-refresh" type="button" class="settings-secondary settings-secondary--compact">重试</button>'
+    : '<p class="pet-store-note">暂无最近订单</p>';
+  return [
+    '<details id="pet-store-recent-orders" class="settings-surface-card pet-store-order__history-wrap">',
+    `<summary id="pet-store-recent-summary">${petStoreIcon("orders")}最近订单</summary>`,
+    '<div class="pet-store-order__recent-body">',
+    rows.length ? '<ul class="pet-store-order__history">' + rows.join("") + '</ul>' : empty,
+    hasRemovableOrders ? `<button id="pet-store-remove-recent" type="button" class="settings-secondary settings-secondary--compact"${hasSelection && !petStoreRecentRemovalBusy ? "" : " disabled"}>${petStoreRecentRemovalBusy ? "正在删除…" : "删除所选"}</button>` : "",
+    petStoreRecentRemovalMessage ? `<p class="pet-store-note" role="status">${escapeHtml(petStoreRecentRemovalMessage)}</p>` : "",
+    '</div>',
+    '</details>',
+  ].join("\n");
+}
+
+async function removeSelectedRecentOrders(): Promise<void> {
+  const accountName = petStoreClientSnapshot?.accountName;
+  if (!accountName || petStoreRecentRemovalBusy || petStoreAccountBusy) return;
+  const ids = visibleRecentPetStoreOrders()
+    .filter((order) => order.status !== "pending-payment" && petStoreSelectedRecentOrderIds.has(order.orderId))
+    .map((order) => order.orderId);
+  if (!ids.length) return;
+  if (!await showConfirm("删除最近订单", `从本机的最近订单移除所选 ${ids.length} 笔记录。已购商品仍可从商品卡查看。`, { confirmLabel: "删除", danger: true })) return;
+  if (accountName !== petStoreClientSnapshot?.accountName || petStoreAccountBusy) return;
+  petStoreRecentRemovalBusy = true;
+  petStoreRecentRemovalMessage = "";
+  updatePetStoreHistoryView();
+  try {
+    const result = await api.petStore.removeRecentOrders(ids);
+    if (accountName !== petStoreClientSnapshot?.accountName) return;
+    if (!result.ok) {
+      petStoreRecentRemovalMessage = result.detail;
+      return;
+    }
+    for (const id of result.hiddenOrderIds) {
+      petStoreHiddenRecentOrderIds.add(id);
+      petStoreSelectedRecentOrderIds.delete(id);
+    }
+    if (petStoreCurrentOrder && petStoreHiddenRecentOrderIds.has(petStoreCurrentOrder.orderId)) {
+      petStoreOrderDetailsOpen = false;
+      petStoreOrderMessage = "";
+      updatePetStoreSection("#pet-store-order-region", renderPetStoreOrderRegion());
+    }
+    petStoreRecentRemovalMessage = `已删除 ${result.hiddenOrderIds.length} 条最近记录。`;
+  } catch {
+    if (accountName === petStoreClientSnapshot?.accountName) petStoreRecentRemovalMessage = "删除失败，请重试。";
+  } finally {
+    petStoreRecentRemovalBusy = false;
+    updatePetStoreHistoryView();
+    if (document.activeElement === document.body) contentControl.querySelector<HTMLElement>("#pet-store-recent-summary")?.focus({ preventScroll: true });
+  }
+}
+
+function renderPetStoreOrderRegion(): string {
+  const order = petStoreCurrentOrder;
+  const paymentPending = order?.status === "pending-payment";
+  if (!petStoreOrderDetailsOpen && !paymentPending) return "";
+  const message = petStoreOrderMessage
+    ? `<p class="pet-store-note is-${petStoreOrderMessageTone}" role="status">${escapeHtml(petStoreOrderMessage)}</p>`
+    : "";
+  if (!order) return message ? `<section class="settings-surface-card pet-store-order">${message}</section>` : "";
+  const entitled = hasActivePetStoreEntitlement(order.itemId);
+  const claimConfirmed = order.buyerConfirmed === true;
+  const claimMessage = order.status === "pending-payment" && claimConfirmed
+    ? "已确认账号，可在小程序订单中继续付款。"
+    : order.status === "paid" && entitled
+      ? petStoreOrderInstalled ? "风格包已安装。" : "可下载并安装风格包。"
+      : "";
+  const qrUsable = order.status === "pending-payment" && !claimConfirmed && petStoreOrderQrDataUrl && Date.parse(petStoreOrderQrExpiresAt) > Date.now();
+  const safeQr = qrUsable && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(petStoreOrderQrDataUrl) ? petStoreOrderQrDataUrl : "";
+  return [
+    '<section class="settings-surface-card pet-store-order" aria-label="订单详情">',
+    `<div class="pet-store-order__summary"><h3 id="pet-store-order-title" tabindex="-1">订单详情</h3><strong>${petStoreOrderStatusText(order.status)}</strong><span>¥${(order.amountMinor / 100).toFixed(2)}</span></div>`,
+    `<p class="pet-store-order__id">订单号 <span>${escapeHtml(order.orderId)}</span></p>`,
+    claimMessage ? `<p class="pet-store-note" role="status">${claimMessage}</p>` : "",
+    safeQr ? `<div class="pet-store-order__payment"><img src="${safeQr}" alt="${petStoreOrderPaymentMode === "wechat-mini-program" ? "打开微信小程序的二维码" : "微信支付二维码"}" /><span>${petStoreOrderPaymentMode === "wechat-mini-program" ? "请使用微信扫码进入小程序，确认桌宠账号和订单后购买" : "请使用微信扫码付款"}；二维码有效期至 ${escapeHtml(new Date(petStoreOrderQrExpiresAt).toLocaleString())}</span></div>` : "",
+    '<div class="pet-store-order__actions">',
+    order.status === "pending-payment" && !safeQr && !claimConfirmed
+      ? '<button id="pet-store-payment-refresh" type="button" class="settings-secondary settings-secondary--compact">加载付款码</button>'
+      : "",
+    `<button id="pet-store-order-refresh" type="button" class="settings-secondary settings-secondary--compact"${petStoreOrderBusy || petStoreAccountBusy ? " disabled" : ""}>${petStoreOrderBusy ? "处理中…" : "查询订单状态"}</button>`,
+    order.status === "paid" && entitled && !petStoreOrderInstalled
+      ? `<button id="pet-store-order-install" type="button" class="settings-secondary settings-secondary--compact pet-store-primary"${petStoreOrderBusy ? " disabled" : ""}>${petStoreOrderBusy ? "处理中…" : "下载并安装"}</button>`
+      : "",
+    !paymentPending ? '<button id="pet-store-order-close" type="button" class="settings-secondary settings-secondary--compact">收起</button>' : "",
+    '</div>',
+    message,
+    '</section>',
+  ].join("\n");
+}
+
+function renderPetStoreItem(item: PetStoreCatalogItem): string {
+  const price = item.currency === "CNY" && Number.isInteger(item.priceMinor) && item.priceMinor >= 0
+    ? `¥${(item.priceMinor / 100).toFixed(2)}`
+    : "";
+  const previewUrl = item.preview?.kind === "local-managed" && /^penguin-pet:\/\/[a-zA-Z0-9._-]+\/IDLE\.webm$/i.test(item.preview.url)
+    ? item.preview.url
+    : item.preview?.kind === "approved-preview" && /^https:\/\//i.test(item.preview.url)
+      ? item.preview.url
+      : "";
+  const approvedImageDataUrl = item.preview?.kind === "approved-inline"
+    && item.preview.dataUrl.length <= 7_100_000
+    && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(item.preview.dataUrl)
+    ? item.preview.dataUrl
+    : "";
+  const hasOpenPaymentOrder = petStoreCurrentOrder?.status === "pending-payment";
+  const owned = hasActivePetStoreEntitlement(item.itemId);
+  const ownedOrder = owned ? petStoreOrderHistory.find((order) => order.itemId === item.itemId && order.status === "paid") : undefined;
+  const available = item.releaseStatus === "released" && item.availability === "available";
+  const buyEnabled = petStoreClientSnapshot?.authenticated === true && available
+    && !petStoreOrderBusy && !petStoreAccountBusy && !hasOpenPaymentOrder;
+  const buyLabel = petStoreOrderBusy
+    ? "处理中…"
+    : buyEnabled
+      ? "立即购买"
+      : hasOpenPaymentOrder
+        ? "请先完成当前订单"
+        : available && !petStoreClientSnapshot?.authenticated
+          ? "登录后购买"
+          : available ? "暂不可购买" : "准备中";
+  return [
+    `<article class="settings-surface-card pet-style-store__product" aria-label="${escapeHtml(item.name)}">`,
+    '<div class="pet-style-store__media">',
+    previewUrl
+      ? `  <video class="pet-style-store__video" src="${escapeHtml(previewUrl)}" autoplay loop muted playsinline aria-label="${escapeHtml(item.name)} 动态预览"></video>`
+      : approvedImageDataUrl
+        ? `  <img class="pet-style-store__image-preview" src="${escapeHtml(approvedImageDataUrl)}" alt="${escapeHtml(item.name)} 商品预览" loading="lazy" />`
+        : '  <div class="pet-style-store__preview" role="img" aria-label="预览暂不可用">预览暂不可用</div>',
+    '</div>',
+    '<div class="pet-style-store__product-copy">',
+    `<h3>${escapeHtml(item.name)}</h3>`,
+    `<p class="pet-style-store__price">${price && !available ? "建议价 " : ""}${price || "价格待定"}</p>`,
+    '  <div class="pet-style-store__actions">',
+    owned
+      ? ownedOrder
+        ? `<button class="settings-secondary settings-secondary--compact pet-store-primary" type="button" data-store-order="${escapeHtml(ownedOrder.orderId)}"${petStoreOrderBusy || petStoreAccountBusy ? " disabled" : ""}>查看已购订单${petStoreIcon("arrow")}</button>`
+        : '<span class="pet-store-note">已购买</span>'
+      : `<button class="settings-secondary settings-secondary--compact pet-store-primary" type="button" data-store-buy="${escapeHtml(item.itemId)}"${buyEnabled ? "" : " disabled"}>${buyLabel}</button>`,
+    '  </div>',
+    '</div>',
+    '</article>',
+  ].join("\n");
+}
+
+function renderPetStoreProducts(): string {
+  const products = petStoreCatalogItems.map(renderPetStoreItem).join("\n");
+  if (petStoreCatalogServiceStatus === "unavailable") {
+    return '<div class="settings-surface-card pet-store-catalog-status"><p class="pet-store-note" role="status">暂时无法读取线上商品。</p><button id="pet-store-refresh" type="button" class="settings-secondary settings-secondary--compact">重试</button></div>' + products;
+  }
+  return products || `<p class="pet-store-note" role="status">${petStoreCatalogLoaded ? "暂无商品" : "正在读取商品…"}</p>`;
+}
+
+function renderPetStoreRegion(): string {
+  const petStoreBusy = petStoreRedeeming || petStoreInstalling;
+  return [
+    '<article class="pet-style-store" aria-label="宠物商店">',
+    `  <div id="pet-store-account-region">${renderPetStoreAccountRegion()}</div>`,
+    `  <div id="pet-store-products-region">${renderPetStoreProducts()}</div>`,
+    `  <div id="pet-store-order-region">${renderPetStoreOrderRegion()}</div>`,
+    `  <div id="pet-store-history-region">${renderPetStoreOrderHistory()}</div>`,
+    '  <section class="settings-surface-card pet-store-redeem">',
+    `    <label for="pet-store-redeem-code">${petStoreIcon("redeem")}激活码</label>`,
+    '    <div class="pet-store-redeem__row">',
+    `      <input id="pet-store-redeem-code" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴激活码" value="${escapeHtml(petStoreRedeemCode)}" />`,
+    `      <button id="pet-store-redeem" class="settings-secondary settings-secondary--compact pet-store-primary" type="button"${petStoreBusy ? " disabled" : ""}>${petStoreRedeeming ? "兑换中…" : "兑换"}</button>`,
+    '    </div>',
+    '    <details id="pet-store-offline-install" class="pet-store-offline-install"><summary id="pet-store-offline-summary">离线安装风格包</summary>',
+    `      <button id="pet-store-install" class="settings-secondary settings-secondary--compact" type="button"${petStoreBusy ? " disabled" : ""}>${petStoreInstalling ? "安装中…" : "选择并安装 .ppsb 风格包"}</button>`,
+    '    </details>',
+    `    <p id="pet-store-feedback" class="pet-store-feedback is-${petStoreMessageTone}" role="status" aria-live="polite"${petStoreMessage ? "" : " hidden"}>${escapeHtml(petStoreMessage)}</p>`,
+    '  </section>',
+    '  <details id="pet-store-entitlements-panel" class="settings-surface-card pet-store-entitlements"><summary id="pet-store-entitlements-summary">商品权益</summary>',
+    `    <div id="pet-store-entitlements-region">${petStoreEntitlementsLoaded ? renderPetStoreEntitlements() : '<p class="pet-store-entitlements__empty">正在读取…</p>'}</div>`,
+    '  </details>',
+    '</article>',
+  ].join("\n");
+}
+function updatePetStoreSection(selector: string, html: string): void {
+  const region = contentControl.querySelector<HTMLElement>(selector);
+  if (!region) return;
+  const openDetails = new Set(Array.from(region.querySelectorAll<HTMLDetailsElement>("details[open][id]"), (detail) => detail.id));
+  const active = document.activeElement instanceof HTMLElement && region.contains(document.activeElement)
+    ? document.activeElement
+    : null;
+  const focusSelector = active?.id
+    ? `#${CSS.escape(active.id)}`
+    : active?.dataset.storeBuy
+      ? `[data-store-buy="${CSS.escape(active.dataset.storeBuy)}"]`
+      : active?.dataset.storeOrder
+        ? `[data-store-order="${CSS.escape(active.dataset.storeOrder)}"]`
+      : "";
+  region.innerHTML = html;
+  for (const id of openDetails) {
+    const detail = region.querySelector<HTMLDetailsElement>(`#${CSS.escape(id)}`);
+    if (detail) detail.open = true;
+  }
+  if (focusSelector) region.querySelector<HTMLElement>(focusSelector)?.focus({ preventScroll: true });
+}
+
+function updatePetStoreAccountView(): void {
+  updatePetStoreSection("#pet-store-account-region", renderPetStoreAccountRegion());
+}
+
+function updatePetStoreProductsView(): void {
+  updatePetStoreSection("#pet-store-products-region", renderPetStoreProducts());
+}
+
+function updatePetStoreOrderView(): void {
+  updatePetStoreSection("#pet-store-order-region", renderPetStoreOrderRegion());
+  updatePetStoreHistoryView();
+  const logout = contentControl.querySelector<HTMLButtonElement>("#pet-store-logout");
+  if (logout) logout.disabled = petStoreOrderBusy || petStoreAccountBusy;
+}
+
+function updatePetStoreHistoryView(): void {
+  updatePetStoreSection("#pet-store-history-region", renderPetStoreOrderHistory());
+}
+
+function updatePetStoreEntitlementsView(): void {
+  updatePetStoreSection("#pet-store-entitlements-region", petStoreEntitlementsLoaded
+    ? renderPetStoreEntitlements()
+    : '<p class="pet-store-entitlements__empty">正在读取…</p>');
+}
+
+function updatePetStoreView(): void {
+  updatePetStoreSection("#pet-store-region", renderPetStoreRegion());
+}
+
+function renderPetStyleWorkspaceContent(settings: PetSettings): string {
+  if (petStyleWorkspaceView === "store") {
+    return `<div id="pet-store-region">${renderPetStoreRegion()}</div>`;
+  }
   const styles = settings.petStyles?.length ? settings.petStyles : [{ id: "default-penguin", name: "默认企鹅", source: "builtin" as const }];
   const editor = styles.find((style) => style.id === petStyleEditorId) ?? styles.find((style) => style.id === settings.activePetStyleId) ?? styles[0];
   if (!editor) return '<div class="settings-empty">暂无宠物风格</div>';
+  const isProtected = isProtectedPetStyle(editor.id);
+  const isPreset = isPresetPetStyleSource(editor.source) || isProtected;
+  const editorStates = PET_STYLE_STATE_META.filter((meta) => !isPreset || isPetStyleStateConfigured(editor, meta.id));
   return [
     '<section class="pet-style-library">',
-    '  <div class="pet-style-library__header"><div><strong>我的风格</strong></div><span>' + styles.length + ' 套</span></div>',
+    '  <div class="pet-style-library__header"><div><strong>我的风格</strong></div>',
+    '    <div class="pet-style-library__actions">',
+    `      <span>${styles.length} 套</span>`,
+    `      <button id="import-pet-style" class="settings-secondary settings-secondary--compact" type="button"${importingPetStyle ? " disabled" : ""}>${importingPetStyle ? "导入中…" : "导入风格"}</button>`,
+    '    </div>',
+    '  </div>',
     '  <div class="pet-style-library__list">' + styles.map((style) => renderPetStyleCard(style, settings)).join("") + '</div>',
     '</section>',
     '<section class="pet-style-editor" aria-label="编辑宠物状态">',
-    '  <div class="pet-style-editor__header"><div><strong>' + escapeHtml(editor.name) + '</strong><small>' + (editor.source === "builtin" ? '内置状态不可替换，可在下方添加新状态' : '导入视频后会自动命名并加入播放循环') + '</small></div><span>' + petStyleStateCount(editor) + ' 个状态</span></div>',
-    '  <div class="pet-style-state-list">' + PET_STYLE_STATE_META.map((meta) => renderPetStyleStateCard(editor, meta)).join("") + (editor.customStates ?? []).map((state) => renderCustomPetStyleStateCard(editor, state)).join("") + '<button id="add-custom-pet-state" class="pet-style-add-state" type="button" ' + (importingPetStyle || customStateFormOpen ? 'disabled' : '') + '><span aria-hidden="true">＋</span><span><strong>添加自定义状态</strong></span></button>' + renderCustomPetStateForm() + '</div>',
+    '  <div class="pet-style-editor__header"><div><strong>' + escapeHtml(editor.name) + '</strong><small>' + (isProtected ? '已激活设备可离线播放' : isPreset ? '可添加自定义状态' : '导入视频后会自动命名并加入播放循环') + '</small></div><span>' + petStyleStateCount(editor) + (isProtected ? '' : ' / ' + MAX_PET_STYLE_STATE_COUNT) + ' 个状态</span></div>',
+    petStyleStateCount(editor) > MAX_PET_STYLE_STATE_COUNT
+      ? '<p class="pet-style-settings__message is-error" role="status">这套风格已有 ' + petStyleStateCount(editor) + ' 个状态，超过上限。现有状态已保留；删除一些自定义状态后才能继续添加。</p>'
+      : '',
+    '  <div class="pet-style-state-list">' + editorStates.map((meta) => renderPetStyleStateCard(editor, meta)).join("") + (isProtected ? '' : (editor.customStates ?? []).map((state) => renderCustomPetStyleStateCard(editor, state)).join("") + '<button id="add-custom-pet-state" class="pet-style-add-state" type="button" ' + (importingPetStyle || customStateFormOpen || petStyleStateCount(editor) >= MAX_PET_STYLE_STATE_COUNT ? 'disabled' : '') + '><span aria-hidden="true">＋</span><span><strong>' + (petStyleStateCount(editor) >= MAX_PET_STYLE_STATE_COUNT ? '已达到 50 个状态上限' : '添加自定义状态') + '</strong></span></button>' + renderCustomPetStateForm()) + '</div>',
     '</section>',
   ].join("");
 }
 
+function renderPetStylePageBody(settings: PetSettings, animate = false): string {
+  return `<div class="pet-style-workspace-panel${animate ? " is-soft-refreshing" : ""}">${renderPetStyleWorkspaceContent(settings)}</div>`;
+}
+
 function renderPetStylePage(settings: PetSettings): string {
   return [
-    '<div class="settings-page settings-page--pet-styles">',
-    '  <div class="settings-title-row"><div><div class="settings-page-kicker">PET STYLE</div><h1>宠物风格</h1></div><button id="import-pet-style" class="settings-secondary settings-secondary--compact" type="button" ' + (importingPetStyle ? 'disabled' : '') + '>' + (importingPetStyle ? '导入中…' : '导入风格') + '</button></div>',
+    `<div class="settings-page settings-page--pet-styles" data-pet-style-workspace="${petStyleWorkspaceView}">`,
+    '  <div class="settings-title-row"><div><div class="settings-page-kicker">PET STYLE</div><h1>宠物风格</h1></div></div>',
+    '  <nav class="pet-style-workspace-tabs" aria-label="宠物风格工作区"><button type="button" data-pet-style-view="styles" aria-pressed="' + String(petStyleWorkspaceView === "styles") + '">我的风格</button><button type="button" data-pet-style-view="store" aria-pressed="' + String(petStyleWorkspaceView === "store") + '">宠物商店</button></nav>',
     renderPetStyleFeedback(),
     '  <div id="pet-style-page-body">' + renderPetStylePageBody(settings) + '</div>',
     '</div>',
@@ -1999,7 +3020,6 @@ function renderAppearancePage(settings: PetSettings): string {
         <div><div class="settings-page-kicker">APPEARANCE</div><h1>外观</h1></div>
         <span class="settings-save-state ${dirty ? "is-dirty" : ""}">${dirty ? "待保存" : "已保存"}</span>
       </div>
-      <p class="settings-page-intro">选择桌宠设置中心的主题和宠物风格。</p>
       <div class="settings-section-title">外观主题</div>
       <section class="settings-surface-card settings-surface-card--padded">${renderThemePicker(settings.theme)}</section>
       <div class="settings-section-title">宠物风格</div>
@@ -2024,11 +3044,10 @@ function renderPersonalizationPage(settings: PetSettings): string {
         <div><div class="settings-page-kicker">PERSONALIZATION</div><h1>个性化</h1></div>
         <span class="settings-save-state ${dirty ? "is-dirty" : ""}">${dirty ? "待保存" : "已保存"}</span>
       </div>
-      <p class="settings-page-intro">调整桌宠的称呼、表达方式和陪伴习惯。</p>
 
       <div class="settings-section-title">称呼</div>
       <section class="settings-surface-card personalization-callname-card" aria-label="桌宠称呼设置">
-        <div class="settings-surface-card__heading"><span class="setting-card__icon setting-card__icon--purple" aria-hidden="true">◉</span><div><strong>称呼</strong><small>这些称呼会用于日常对话。</small></div></div>
+        <div class="settings-surface-card__heading"><span class="setting-card__icon setting-card__icon--purple" aria-hidden="true">◉</span><div><strong>称呼</strong></div></div>
         <div class="pet-callname-card__fields">
           <label class="pet-callname-field"><span>桌宠</span><input data-setting="petName" type="text" maxlength="24" value="${escapeHtml(settings.petName)}" autocomplete="off" /></label>
           <label class="pet-callname-field"><span>主人</span><input data-setting="userName" type="text" maxlength="24" value="${escapeHtml(settings.userName)}" autocomplete="off" /></label>
@@ -2037,15 +3056,16 @@ function renderPersonalizationPage(settings: PetSettings): string {
 
       <div class="settings-section-title">回复风格</div>
       <section class="settings-surface-card personalization-style-card">
-        <div class="settings-surface-card__heading"><span class="setting-card__icon setting-card__icon--blue" aria-hidden="true">文</span><div><strong>回复风格</strong><small>选择桌宠说话时更接近你的方式。</small></div></div>
+        <div class="settings-surface-card__heading"><span class="setting-card__icon setting-card__icon--blue" aria-hidden="true">文</span><div><strong>回复风格</strong></div></div>
         <select id="personalization-reply-style" class="agent-select personalization-select" data-personalization-setting="replyStyle" aria-label="回复风格">${replyOptions}</select>
       </section>
 
       <div class="settings-section-title">互动偏好</div>
       <section class="settings-surface-card settings-surface-card--preferences personalization-preferences-card">
-        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>陪伴时始终置顶</strong><small>让桌宠始终出现在其他窗口上方</small></span><span class="cute-switch"><input data-setting="alwaysOnTop" type="checkbox" ${settings.alwaysOnTop ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>消息气泡</strong><small>显示桌宠的聊天和提醒气泡</small></span><span class="cute-switch"><input data-setting="showWeChatBubbles" type="checkbox" ${settings.showWeChatBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>处理中提示</strong><small>桌宠思考或处理任务时显示提示</small></span><span class="cute-switch"><input data-setting="showThinkingBubbles" type="checkbox" ${settings.showThinkingBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>陪伴时始终置顶</strong></span><span class="cute-switch"><input data-setting="alwaysOnTop" type="checkbox" ${settings.alwaysOnTop ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>消息气泡</strong></span><span class="cute-switch"><input data-setting="showWeChatBubbles" type="checkbox" ${settings.showWeChatBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>处理中提示</strong></span><span class="cute-switch"><input data-setting="showThinkingBubbles" type="checkbox" ${settings.showThinkingBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>实时聊天</strong><small>QQ 和微信日常聊天只发最终回复，私聊可用刷B站</small></span><span class="cute-switch"><input data-setting="realtimeChatEnabled" type="checkbox" ${settings.realtimeChatEnabled ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
       </section>
 
       <button id="settings-save" class="settings-done" type="button" ${saving || !dirty ? "disabled" : ""}>${saving ? "保存中…" : "保存"}</button>
@@ -2061,35 +3081,24 @@ function renderHome(settings: PetSettings): string {
     <div class="settings-page settings-page--home">
       <div class="settings-title-row"><div><div class="settings-page-kicker">SETTINGS</div><h1>设置</h1></div></div>
       <div class="home-main-column">
-          <div class="settings-section-title">外观</div>
-          ${renderSettingCardCompact({ id: "open-appearance-settings", icon: "sparkle", iconColor: "purple", title: "外观主题", description: "主题、模式和桌宠风格" })}
+          <div class="settings-section-title">桌宠</div>
+          ${renderSettingCardCompact({ id: "open-appearance-settings", icon: "sparkle", iconColor: "purple", title: "外观主题" })}
+          ${renderSettingCardCompact({ id: "open-personalization", icon: "personalization", iconColor: "purple", title: "个性化" })}
+          ${renderSettingCardCompact({ id: "open-pet-perception", icon: "pet-perception", iconColor: "orange", title: "桌宠感知" })}
 
-          <div class="settings-section-title">个性化</div>
-          ${renderSettingCardCompact({ id: "open-personalization", icon: "personalization", iconColor: "purple", title: "个性化", description: "称呼、回复风格和互动偏好" })}
+          <div class="settings-section-title">AI</div>
+          ${renderSettingCardCompact({ id: "open-agent-config", icon: "agent", iconColor: "purple", title: "AI Agent" })}
+          ${renderSettingCardCompact({ id: "open-project-hub", icon: "task", iconColor: "purple", title: "Project Hub" })}
+          ${renderSettingCardCompact({ id: "open-auto-memory", icon: "memory", iconColor: "green", title: "自动记忆", badge: autoMemoryEnabled ? "已开启" : "已关闭" })}
 
-          <div class="settings-section-title">机器人中心</div>
-          ${renderSettingCardCompact({ id: "open-bot-center", icon: "bots", iconColor: "blue", title: "机器人中心", description: "管理已连接的机器人账号", badge: accountCount > 0 ? `${accountCount} 个账号` : "未配置", ariaLabel: "打开机器人中心" })}
-
-          <div class="settings-section-title">AI 能力</div>
-          ${renderSettingCardCompact({ id: "open-agent-config", icon: "agent", iconColor: "purple", title: "AI Agent", description: "Agent 模型与能力配置" })}
-          ${renderSettingCardCompact({ id: "open-auto-memory", icon: "memory", iconColor: "green", title: "自动记忆", description: "桌宠会自动学习重要信息", badge: autoMemoryEnabled ? "已开启" : "已关闭" })}
+          <div class="settings-section-title">连接</div>
+          ${renderSettingCardCompact({ id: "open-bot-center", icon: "bots", iconColor: "blue", title: "机器人中心", badge: accountCount > 0 ? `${accountCount} 个账号` : "未配置", ariaLabel: "打开机器人中心" })}
 
           <div class="settings-section-title">系统</div>
-          ${renderSettingCardCompact({ id: "open-pet-perception", icon: "pet-perception", iconColor: "orange", title: "桌宠感知", description: "感知设置与陪伴规则" })}
-          ${renderSettingCardCompact({ id: "open-diagnostics", icon: "diagnostics", iconColor: "yellow", title: "诊断中心", description: "运行状态与问题诊断" })}
-          ${renderSettingCardCompact({ id: "open-data-settings", icon: "privacy", iconColor: "blue", title: "数据与隐私", description: "数据管理与隐私设置" })}
-          ${renderSettingCardCompact({ id: "open-about-settings", icon: "info", iconColor: "gray", title: "关于", description: "版本信息与帮助" })}
-
-          ${renderFirstUseGuide()}
-
-          <div class="settings-section-title">更多偏好</div>
-          <section class="settings-surface-card settings-surface-card--preferences">
-            <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>始终置顶</strong></span><span class="cute-switch"><input data-setting="alwaysOnTop" type="checkbox" ${settings.alwaysOnTop ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-            <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>聊天记录</strong></span><span class="cute-switch"><input data-setting="saveChatHistory" type="checkbox" ${settings.saveChatHistory ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-            <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>消息气泡总开关</strong></span><span class="cute-switch"><input data-setting="showWeChatBubbles" type="checkbox" ${settings.showWeChatBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-            <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>处理中提示</strong></span><span class="cute-switch"><input data-setting="showThinkingBubbles" type="checkbox" ${settings.showThinkingBubbles ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
-          </section>
-          <button id="settings-save" class="settings-done" type="button" ${saveDisabled}>${saveLabel}</button>
+          ${renderSettingCardCompact({ id: "open-diagnostics", icon: "diagnostics", iconColor: "yellow", title: "诊断中心" })}
+          ${renderSettingCardCompact({ id: "open-data-settings", icon: "privacy", iconColor: "blue", title: "数据与隐私" })}
+          ${renderSettingCardCompact({ id: "open-about-settings", icon: "info", iconColor: "gray", title: "关于" })}
+          ${dirty ? `<button id="settings-save" class="settings-done" type="button" ${saveDisabled}>${saveLabel}</button>` : ""}
       </div>
     </div>
   `;
@@ -2099,27 +3108,45 @@ function aboutVersionLabel(): string {
   return diagnosticAppVersion || "当前版本读取中";
 }
 
+function aboutUpdateStatusLabel(): string {
+  if (updateDownloading) return "正在下载并验证更新";
+  if (updateChecking) return "正在检查更新";
+  if (updateFeedbackState === "available" && updateResult?.latestVersion) {
+    return `检测到新版本 v${updateResult.latestVersion}`;
+  }
+  if (updateFeedbackState === "current") {
+    return updateResult?.versionSource === "github-release" ? "已核对公开版本" : "当前已是最新版本";
+  }
+  if (updateFeedbackState === "error") return "更新检查失败";
+  return "尚未检查更新";
+}
+
 function renderAboutUpdateCard(): string {
   const result = updateResult;
-  const updateState = updateChecking ? "checking" : updateFeedbackState;
+  const updateState = updateChecking || updateDownloading ? "checking" : updateFeedbackState;
+  const currentVersion = result?.currentVersion ?? aboutVersionLabel();
   const detail = updateChecking
     ? "正在检查 GitHub 更新…"
-    : updateMessage || result?.detail || "尚未检查 GitHub 更新";
-  const versionSummary = result?.latestVersion
-    ? `当前 v${escapeHtml(result.currentVersion)} · 最新 v${escapeHtml(result.latestVersion)}`
-    : `当前 v${escapeHtml(aboutVersionLabel())}`;
+    : updateDownloading
+      ? `正在下载并验证更新… ${updateDownloadPercent}%`
+      : updateMessage || result?.detail || "点击“检查更新”获取最新版本状态。";
+  const statusLabel = aboutUpdateStatusLabel();
   const assetSummary = result?.assets.length
     ? result.assets.map((asset) => `${asset.kind === "nsis" ? "安装包" : "便携包"} · SHA-256 ${asset.sha256}`).join("\n")
     : "";
   return `
     <section id="about-update-card" class="about-card about-card--update">
       <div class="about-card__header">
-        <div><strong>程序升级</strong><small id="about-update-version">${versionSummary}</small><small class="about-card__source">更新源：GitHub 公共仓库</small></div>
-        <button id="check-updates" class="settings-secondary settings-secondary--compact" type="button" ${updateChecking ? "disabled" : ""}>${updateChecking ? "检查中…" : "检查更新"}</button>
+        <div class="about-card__upgrade-title"><span id="about-update-version" class="about-card__version-badge">当前版本 v${escapeHtml(currentVersion)}</span></div>
+        <div class="about-card__upgrade-actions">
+          <button id="open-github-project" class="about-card__link" type="button">GitHub</button>
+          <button id="open-update-notes" class="about-card__link" type="button">更新日志</button>
+          <button id="check-updates" class="settings-secondary settings-secondary--compact" type="button" ${updateChecking || updateDownloading ? "disabled" : ""}>${updateChecking ? "检查中…" : "检查更新"}</button>
+        </div>
       </div>
       <div id="about-update-status" class="about-card__status" data-update-state="${updateState}">
-        <span class="about-card__status-copy"><span class="about-card__status-indicator" aria-hidden="true"></span><span id="about-update-detail" role="status" aria-live="polite">${escapeHtml(detail)}</span></span>
-        ${result?.releasePageUrl ? `<button id="open-update-download" class="settings-secondary settings-secondary--compact" type="button">打开下载页</button>` : ""}
+        <span class="about-card__status-copy"><span class="about-card__status-indicator" aria-hidden="true"></span><span class="about-card__status-text"><strong id="about-update-state-label">${escapeHtml(statusLabel)}</strong><span id="about-update-detail" role="status" aria-live="polite">${escapeHtml(detail)}</span></span></span>
+        <span id="update-download-actions">${renderUpdateDownloadActions(result)}</span>
       </div>
       <ul id="about-update-notes" class="about-card__notes" ${result?.releaseNotes.length ? "" : "hidden"}>${result?.releaseNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join("") ?? ""}</ul>
       <code id="about-update-checksum" class="about-card__checksum" ${assetSummary ? "" : "hidden"}>${escapeHtml(assetSummary)}</code>
@@ -2132,16 +3159,8 @@ function renderAbout(settings: PetSettings): string {
   const visibleAgentCount = agentConfigs(settings).length;
   return `
     <div class="settings-page settings-page--about">
-      <div class="settings-title-row">
-        <div><div class="settings-page-kicker">ABOUT</div><h1>关于</h1></div>
-        <span class="settings-save-state">${escapeHtml(aboutVersionLabel())}</span>
-      </div>
-      <section class="about-hero" aria-label="应用信息">
-        <span class="about-hero__mark" aria-hidden="true">✦</span>
-        <div class="about-hero__copy">
-          <strong>Penguin Desktop Pet</strong>
-        </div>
-        <span class="about-hero__version">v${escapeHtml(aboutVersionLabel())}</span>
+      <section class="about-hero" aria-label="Petomoko 应用介绍">
+        <img class="about-hero__artwork" src="${new URL("../../assets/branding/petomoko-about.webp", import.meta.url).href}" alt="Petomoko. PERSONAL AI COMPANION" width="1774" height="887" />
       </section>
 
       ${renderAboutUpdateCard()}
@@ -2230,6 +3249,11 @@ function renderDataPage(): string {
       </div>
       <small id="data-summary-message" class="data-summary-message" ${dataSummaryMessage ? "" : "hidden"}>${escapeHtml(dataSummaryMessage)}</small>
 
+      <div class="settings-section-title">聊天记录</div>
+      <section class="settings-surface-card settings-surface-card--preferences data-preferences-card">
+        <label class="setting-card-compact setting-card-compact--static"><span class="setting-card__copy"><strong>保存聊天记录</strong><small>关闭后不再保存新的聊天记录</small></span><span class="cute-switch"><input data-setting="saveChatHistory" type="checkbox" ${draftSettings?.saveChatHistory ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+      </section>
+
       <div class="settings-section-title">本机数据范围</div>
       <section class="data-summary-list" aria-live="polite">
         ${renderLocalDataSummary()}
@@ -2244,13 +3268,13 @@ function renderDataPage(): string {
           ${deletingManagedData ? "正在清理并准备重启…" : managedDataFileCount > 0 ? "删除应用托管数据（重启）" : "暂无应用托管数据"}
         </button>
       </section>
+      <button id="settings-save" class="settings-done" type="button" ${saving || !dirty ? "disabled" : ""}>${saving ? "保存中…" : "保存全部"}</button>
     </div>
   `;
 }
 
 interface MemoryCategoryGroup {
   title: string;
-  description: string;
   icon: string;
   className: string;
   entries: MemoryEntry[];
@@ -2258,10 +3282,10 @@ interface MemoryCategoryGroup {
 
 function memoryCategoryGroups(entries: MemoryEntry[]): MemoryCategoryGroup[] {
   return [
-    { title: "项目记忆", description: "关于你正在进行的项目和目标", icon: "▰", className: "project", entries: entries.filter((entry) => entry.type === "project" || entry.type === "knowledge") },
-    { title: "偏好记忆", description: "关于你的偏好和习惯", icon: "♥", className: "preference", entries: entries.filter((entry) => entry.type === "preference") },
-    { title: "工作方式", description: "关于你的工作流程和风格", icon: "✦", className: "habit", entries: entries.filter((entry) => entry.type === "behavior" || entry.type === "skill" || entry.type === "user_profile" || entry.type === "temporary") },
-    { title: "重要决定", description: "关于你的重要决策和选择", icon: "▮", className: "decision", entries: entries.filter((entry) => entry.type === "decision") },
+    { title: "项目记忆", icon: "▰", className: "project", entries: entries.filter((entry) => entry.type === "project" || entry.type === "knowledge") },
+    { title: "偏好记忆", icon: "♥", className: "preference", entries: entries.filter((entry) => entry.type === "preference") },
+    { title: "工作方式", icon: "✦", className: "habit", entries: entries.filter((entry) => entry.type === "behavior" || entry.type === "skill" || entry.type === "user_profile" || entry.type === "temporary") },
+    { title: "重要决定", icon: "▮", className: "decision", entries: entries.filter((entry) => entry.type === "decision") },
   ];
 }
 
@@ -2286,9 +3310,61 @@ function renderMemoryEntry(entry: MemoryEntry): string {
 function renderMemoryCategoryDetails(group: MemoryCategoryGroup): string {
   return `
     <section class="memory-category-card memory-category-card--${group.className}">
-      <div class="memory-category-card__header"><span class="memory-category-card__icon" aria-hidden="true">${group.icon}</span><div><strong>${group.title}</strong><small>${group.description}</small></div><span class="memory-category-card__count">${group.entries.length}</span></div>
+      <div class="memory-category-card__header"><span class="memory-category-card__icon" aria-hidden="true">${group.icon}</span><div><strong>${group.title}</strong></div><span class="memory-category-card__count">${group.entries.length}</span></div>
       <div class="memory-category-card__list">${group.entries.length ? group.entries.map(renderMemoryEntry).join("") : `<p class="memory-category-card__empty">还没有相关内容</p>`}</div>
     </section>`;
+}
+
+function memoryStatusDateLabel(timestamp: string | null): string {
+  if (!timestamp) return "暂无";
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return "暂无";
+  return new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
+}
+
+function renderMemoryAutomationStatusCard(): string {
+  const status = memoryAutomationStatus;
+  if (!status) {
+    return "<section id=\"memory-automation-status\" class=\"memory-automation-status\" aria-live=\"polite\"><strong>自动整理状态</strong><p>正在读取自动整理状态…</p></section>";
+  }
+
+  const backfillLabel = status.backfillState === "running"
+    ? "正在补扫历史对话：" + status.backfillConversationsCompleted + "/" + status.backfillConversationsTotal + " 个会话，已检查 " + status.backfillScanned + " 条。"
+    : status.backfillState === "retrying"
+      ? "历史对话补扫遇到待处理消息，将自动重试；已检查 " + status.backfillScanned + " 条。"
+      : status.backfillState === "completed"
+        ? status.backfillConversationsTotal === 0
+          ? "没有可补扫的已保存历史对话。"
+          : "历史对话补扫已完成：检查 " + status.backfillScanned + " 条，跳过 " + status.backfillSkipped + " 条，失败 " + status.backfillFailed + " 条。"
+        : status.backfillState === "paused"
+          ? "历史对话补扫已暂停；开启保存聊天记录后会继续，实时新消息仍可自动整理。"
+          : status.backfillState === "disabled"
+            ? "自动记忆已关闭，新消息和历史对话都不会自动整理。"
+            : status.backfillState === "interrupted"
+              ? "历史对话补扫中断；进度已保存，下次启动会从检查点继续。"
+              : status.backfillState === "unavailable"
+                ? "记忆服务暂不可用，历史对话尚未开始补扫。"
+                : "正在等待历史对话补扫启动…";
+
+  const recentLabel = status.recentProcessedMessages > 0
+    ? status.recentCandidateCount > 0
+      ? "近 7 天处理了 " + status.recentProcessedMessages + " 条新消息，产生 " + status.recentCandidateCount + " 项记忆候选。"
+      : "近 7 天处理了 " + status.recentProcessedMessages + " 条新消息，暂未提炼出新的长期记忆。"
+    : "近 7 天还没有新的自动整理记录。";
+  const queueLabel = status.recentQueuedMessages > 0 ? "另有 " + status.recentQueuedMessages + " 条待处理。" : "";
+  const processingLabel = status.recentProcessingMessages > 0 ? status.recentProcessingMessages + " 条正在提炼。" : "";
+  const failureLabel = status.recentFailedMessages > 0 ? "近 7 天有 " + status.recentFailedMessages + " 条处理失败。" : "";
+  const memoryLabel = status.approvedMemoryCount > 0
+    ? "已保存 " + status.approvedMemoryCount + " 条记忆，最近更新 " + memoryStatusDateLabel(status.lastMemoryUpdatedAt) + "。"
+    : "目前还没有已批准的记忆。";
+  const lastProcessedLabel = status.lastProcessedAt ? "最近处理：" + memoryStatusDateLabel(status.lastProcessedAt) + "。" : "";
+
+  return "<section id=\"memory-automation-status\" class=\"memory-automation-status\" aria-live=\"polite\">" +
+    "<div class=\"memory-automation-status__heading\"><strong>自动整理状态</strong><span>" + (status.enabled ? "已开启" : "已关闭") + "</span></div>" +
+    "<p>" + escapeHtml(backfillLabel) + "</p>" +
+    "<small>" + escapeHtml(recentLabel + queueLabel + processingLabel + failureLabel) + "</small>" +
+    "<small>" + escapeHtml(memoryLabel + " " + lastProcessedLabel) + "</small>" +
+    "</section>";
 }
 
 function renderMemoryPage(): string {
@@ -2300,15 +3376,16 @@ function renderMemoryPage(): string {
       <div class="settings-title-row"><div><div class="settings-page-kicker">AUTO MEMORY</div><h1>自动记忆</h1></div></div>
       <section class="memory-auto-card">
         <span class="setting-card__icon setting-card__icon--green" aria-hidden="true">✦</span>
-        <div class="setting-card__copy"><strong data-auto-memory-title>${autoMemoryEnabled ? "自动记忆已开启" : "自动记忆已关闭"}</strong><small>桌宠会自动保存对未来有帮助的信息。</small></div>
-        <span class="cute-switch"><input id="memory-auto-toggle" type="checkbox" data-personalization-setting="autoMemory" ${autoMemoryEnabled ? "checked" : ""} /><span class="cute-switch__track"></span></span>
+        <div class="setting-card__copy"><strong data-auto-memory-title>${autoMemoryEnabled ? "自动记忆已开启" : "自动记忆已关闭"}</strong></div>
+        <span class="cute-switch"><input id="memory-auto-toggle" type="checkbox" data-personalization-setting="autoMemory" ${autoMemoryEnabled ? "checked" : ""} ${autoMemorySaving ? "disabled" : ""} /><span class="cute-switch__track"></span></span>
       </section>
-      <p class="settings-page-intro">桌宠会从对话中整理对未来有帮助的信息，不保存原始聊天。</p>
+      <p class="settings-page-intro">自动整理会读取已接入机器人的对话及本机已保存历史，只保存提炼后的记忆，不保存原始聊天。</p>
+      ${renderMemoryAutomationStatusCard()}
       <small id="memory-message" class="data-summary-message" ${memoryMessage ? "" : "hidden"}>${escapeHtml(memoryMessage)}</small>
       <div class="memory-known-title">桌宠已经了解</div>
-      <div class="memory-stat-grid">${groups.map((group) => `<article class="memory-stat-card memory-stat-card--${group.className}"><span class="memory-category-card__icon" aria-hidden="true">${group.icon}</span><div><strong>${group.title}</strong><small>${group.description}</small></div><span class="memory-category-card__count">${group.entries.length}</span></article>`).join("")}</div>
+      <div class="memory-stat-grid">${groups.map((group) => `<article class="memory-stat-card memory-stat-card--${group.className}"><span class="memory-category-card__icon" aria-hidden="true">${group.icon}</span><div><strong>${group.title}</strong></div><span class="memory-category-card__count">${group.entries.length}</span></article>`).join("")}</div>
       ${visibleEntries.length === 0 ? `<div class="memory-empty-state">${emptyText}</div>` : ""}
-      ${renderSettingCardCompact({ id: "open-all-memory", icon: "memory-all", iconColor: "purple", title: "管理全部记忆", description: "查看或删除桌宠已经整理的内容" })}
+      ${renderSettingCardCompact({ id: "open-all-memory", icon: "memory-all", iconColor: "purple", title: "管理全部记忆" })}
     </div>`;
 }
 
@@ -2320,6 +3397,7 @@ function renderMemoryAllPage(): string {
     <div class="settings-page settings-page--memory-all">
       <div class="settings-title-row"><div><div class="settings-page-kicker">ALL MEMORY</div><h1>全部记忆</h1></div></div>
       <p class="settings-page-intro">查看或删除桌宠已经整理的内容，聊天原文不会显示在这里。</p>
+      ${renderMemoryAutomationStatusCard()}
       <small id="memory-message" class="data-summary-message" ${memoryMessage ? "" : "hidden"}>${escapeHtml(memoryMessage)}</small>
       <div class="memory-category-grid">${visibleEntries.length ? groups.map(renderMemoryCategoryDetails).join("") : `<div class="memory-empty-state">${emptyText}</div>`}</div>
       <button id="clear-memory" class="memory-clear-link" type="button" ${(visibleEntries.length === 0 || memoryLoading) ? "disabled" : ""}>清除全部记忆</button>
@@ -2438,18 +3516,18 @@ function renderBotTaskNotificationSettings(
 
 function renderBotCenter(settings: PetSettings): string {
   const dingtalkSummary = dingtalkStatus
-    ? dingtalkStatus.detail
+    ? presentChannelDetail(dingtalkStatus)
     : settings.dingtalkAccounts.length > 0
       ? "已保存，等待连接"
       : "未配置";
   const wechatSummary = wechatStatus.connected ? "已连接" : wechatStateLabel(wechatStatus.state);
   const qqSummary = qqStatus
-    ? qqStatus.detail
+    ? presentChannelDetail(qqStatus)
     : settings.qqAccounts.length > 0
       ? "已保存，等待启动"
       : "未配置";
   const feishuSummary = feishuStatus
-    ? feishuStatus.detail
+    ? presentChannelDetail(feishuStatus)
     : settings.feishuAccounts.length > 0
       ? "已保存，等待启动"
       : "未配置";
@@ -2461,7 +3539,6 @@ function renderBotCenter(settings: PetSettings): string {
           <h1>机器人中心</h1>
         </div>
       </div>
-      <p class="settings-page-intro">连接你常用的聊天平台，让桌宠在需要的地方陪伴你。</p>
       <div class="settings-section-title">聊天机器人</div>
       ${renderSettingCardCompact({ id: "open-wechat-config", icon: "wechat", iconColor: "green", title: "微信", description: wechatSummary, badge: wechatStatus.connected ? "已连接" : undefined })}
       ${renderSettingCardCompact({ id: "open-qq-config", icon: "qq", iconColor: "blue", title: "QQ", description: qqSummary, badge: qqStatus?.state === "connected" ? "已连接" : undefined })}
@@ -2472,14 +3549,53 @@ function renderBotCenter(settings: PetSettings): string {
   `;
 }
 
-function renderWeChatAdvancedPanel(): string {
-  return `
-    <div id="wechat-advanced-panel" class="wechat-advanced-panel" ${advancedWeChatOpen ? "" : "hidden"} aria-hidden="${advancedWeChatOpen ? "false" : "true"}">
-      <button id="wechat-import" class="settings-secondary settings-secondary--wide" type="button" ${importingWeChat ? "disabled" : ""}>
-        ${importingWeChat ? "正在导入…" : "导入会话"}
-      </button>
-    </div>
-  `;
+function updateBotCenterStatusCard(platform: "wechat" | "qq" | "feishu" | "dingtalk"): void {
+  const card = contentControl.querySelector<HTMLButtonElement>(`#open-${platform}-config`);
+  if (!card) return;
+
+  let description: string;
+  let connected = false;
+  if (platform === "wechat") {
+    description = wechatStatus.connected ? "已连接" : wechatStateLabel(wechatStatus.state);
+    connected = wechatStatus.connected;
+  } else if (platform === "qq") {
+    description = qqStatus
+      ? presentChannelDetail(qqStatus)
+      : (draftSettings ?? persistedSettings)?.qqAccounts.length
+        ? "已保存，等待启动"
+        : "未配置";
+    connected = qqStatus?.state === "connected";
+  } else if (platform === "feishu") {
+    description = feishuStatus
+      ? presentChannelDetail(feishuStatus)
+      : (draftSettings ?? persistedSettings)?.feishuAccounts.length
+        ? "已保存，等待启动"
+        : "未配置";
+    connected = feishuStatus?.state === "connected";
+  } else {
+    description = dingtalkStatus
+      ? presentChannelDetail(dingtalkStatus)
+      : (draftSettings ?? persistedSettings)?.dingtalkAccounts.length
+        ? "已保存，等待连接"
+        : "未配置";
+    connected = dingtalkStatus?.state === "connected";
+  }
+
+  const descriptionElement = card.querySelector<HTMLElement>(".setting-card__copy small");
+  if (descriptionElement) descriptionElement.textContent = description;
+
+  let badge = card.querySelector<HTMLElement>(".setting-card__badge");
+  if (!connected) {
+    badge?.remove();
+  } else if (badge) {
+    badge.textContent = "已连接";
+  } else {
+    badge = document.createElement("span");
+    badge.className = "setting-card__badge";
+    badge.textContent = "已连接";
+    const arrow = card.querySelector(".setting-card__arrow");
+    card.insertBefore(badge, arrow);
+  }
 }
 
 function renderWeChatSettings(settings: PetSettings): string {
@@ -2504,6 +3620,9 @@ function renderWeChatSettings(settings: PetSettings): string {
             <button id="wechat-reconnect" class="settings-secondary" type="button" ${wechatStatus.state === "connecting" ? "disabled" : ""}>重连</button>
           </span>
         </div>
+        <button id="wechat-import" class="settings-secondary settings-secondary--wide" type="button" ${importingWeChat ? "disabled" : ""}>
+          ${importingWeChat ? "正在导入…" : "导入会话"}
+        </button>
         ${renderWeChatDiagnostics()}
         <small>${settings.wechatAccounts.length > 0 ? `${settings.wechatAccounts.length} 个 Bot 会话` : settings.wechatTokenFile ? "已配置 Bot 会话" : "暂无 Bot 会话"}</small>
         <div id="wechat-qr-login-area">
@@ -2514,16 +3633,15 @@ function renderWeChatSettings(settings: PetSettings): string {
         </button>
       </section>
 
-      <div class="settings-section-title">Bot 账号</div>
+      <div class="settings-section-title">\u5f53\u524d\u8d26\u53f7</div>
       <section class="settings-list wechat-settings-list">
         ${renderWeChatAccounts(settings)}
       </section>
       ${renderBotAgentBinding(settings, "wechat", account)}
       ${renderBotTaskNotificationSettings(settings, "wechat", account)}
 
-      <div class="settings-section-title">消息权限</div>
+      <div class="settings-section-title">Agent 权限</div>
       <section class="settings-list wechat-settings-list">
-        <label class="wechat-allowlist-field"><span>用户白名单</span><textarea data-setting="wechatAllowedUserIds" rows="4">${escapeHtml(settings.wechatAllowedUserIds.join("\n"))}</textarea></label>
         <div class="setting-row agent-access-summary">
           <span class="setting-icon setting-icon--yellow">盾</span>
           <span class="setting-copy">
@@ -2531,13 +3649,6 @@ function renderWeChatSettings(settings: PetSettings): string {
             <small>统一由 Agent 配置管理：${agentAccessModeLabel(agentAccessMode(settings))}</small>
           </span>
         </div>
-      </section>
-
-      <section class="wechat-advanced-section">
-        <button id="wechat-advanced-toggle" class="wechat-advanced-toggle" type="button" aria-expanded="${advancedWeChatOpen ? "true" : "false"}">
-          <span>高级操作</span><span class="wechat-advanced-toggle__arrow" data-open="${advancedWeChatOpen ? "true" : "false"}" aria-hidden="true"></span>
-        </button>
-        ${renderWeChatAdvancedPanel()}
       </section>
 
     </div>
@@ -2548,7 +3659,7 @@ function renderWeChatSettings(settings: PetSettings): string {
 function renderQQSettings(settings: PetSettings): string {
   const account = settings.qqAccounts.find((item) => item.id === settings.activeQQAccountId) ?? settings.qqAccounts[0];
   const status = qqStatus ? channelStateLabel(qqStatus) : account ? "已保存" : "未配置";
-  const connectionDetail = qqStatus?.detail ?? (account ? "账号已保存，等待连接" : "扫码添加 QQ Bot");
+  const connectionDetail = qqStatus ? presentChannelDetail(qqStatus) : (account ? "账号已保存，等待连接" : "扫码添加 QQ Bot");
   const reconnectDisabled = !qqStatus || qqStatus.state === "connecting" || qqStatus.state === "reconnecting";
   return `
     <div class="settings-page settings-page--qq">
@@ -2566,13 +3677,15 @@ function renderQQSettings(settings: PetSettings): string {
       </section>
       <div class="settings-section-title">账号配置</div>
       <section class="agent-detail-form">
-        <label class="agent-detail-field"><span>显示名称</span><input data-qq-config="displayName" value="${escapeHtml(qqForm.displayName || account?.displayName || "")}" /></label>
-        <label class="agent-detail-field"><span>AppID</span><input data-qq-config="appId" value="${escapeHtml(qqForm.appId || account?.appId || "")}" autocomplete="off" /></label>
+        <div class="agent-detail-field">
+          <label for="qq-app-id">AppID</label>
+          ${renderBotIdentifierInput("qq", qqForm.id || account?.id || "new", "appId", "qq-app-id", "QQ AppID", qqForm.appId || account?.appId || "")}
+        </div>
         <label class="agent-detail-field"><span>AppSecret</span><input data-qq-config="clientSecret" type="password" value="${escapeHtml(qqForm.clientSecret)}" autocomplete="new-password" /></label>
       </section>
       ${renderBotAgentBinding(settings, "qq", account)}
       ${renderBotTaskNotificationSettings(settings, "qq", account)}
-      <small id="qq-config-message" class="qq-config-message ${qqMessage && !qqMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(qqMessage || "保存后会立即尝试连接 QQ 网关")}</small>
+      <small id="qq-config-message" class="qq-config-message ${qqMessage && !qqMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(presentBotStatusDetail(qqMessage, botStatusIdentifiers()) || "保存后会立即尝试连接 QQ 网关")}</small>
       <div class="settings-page-actions settings-page-actions--split">
         <button id="qq-remove-config" class="settings-secondary" type="button" ${qqSaving || !account ? "disabled" : ""}>移除当前账号</button>
         <button id="qq-save-config" class="settings-done settings-done--compact" type="button" ${qqSaving ? "disabled" : ""}>${qqSaving ? "正在保存…" : "保存并连接"}</button>
@@ -2583,7 +3696,7 @@ function renderQQSettings(settings: PetSettings): string {
 function renderFeishuSettings(settings: PetSettings): string {
   const account = settings.feishuAccounts.find((item) => item.id === settings.activeFeishuAccountId) ?? settings.feishuAccounts[0];
   const status = feishuStatus ? channelStateLabel(feishuStatus) : account ? "已保存" : "未配置";
-  const connectionDetail = feishuStatus?.detail ?? (account ? "账号已保存，等待连接" : "扫码创建飞书 Bot");
+  const connectionDetail = feishuStatus ? presentChannelDetail(feishuStatus) : (account ? "账号已保存，等待连接" : "扫码创建飞书 Bot");
   const reconnectDisabled = !feishuStatus || feishuStatus.state === "connecting" || feishuStatus.state === "reconnecting";
   return `
     <div class="settings-page settings-page--feishu">
@@ -2607,13 +3720,15 @@ function renderFeishuSettings(settings: PetSettings): string {
 
       <div class="settings-section-title">已有应用</div>
       <section class="agent-detail-form">
-        <label class="agent-detail-field"><span>显示名称</span><input data-feishu-config="displayName" value="${escapeHtml(feishuForm.displayName || account?.displayName || "")}" /></label>
-        <label class="agent-detail-field"><span>AppID</span><input data-feishu-config="appId" value="${escapeHtml(feishuForm.appId || account?.appId || "")}" autocomplete="off" /></label>
+        <div class="agent-detail-field">
+          <label for="feishu-app-id">AppID</label>
+          ${renderBotIdentifierInput("feishu", feishuForm.id || account?.id || "new", "appId", "feishu-app-id", "飞书 AppID", feishuForm.appId || account?.appId || "")}
+        </div>
         <label class="agent-detail-field"><span>AppSecret</span><input data-feishu-config="appSecret" type="password" value="${escapeHtml(feishuForm.appSecret)}" autocomplete="new-password" /></label>
       </section>
       ${renderBotAgentBinding(settings, "feishu", account)}
       ${renderBotTaskNotificationSettings(settings, "feishu", account)}
-      <small id="feishu-config-message" class="qq-config-message ${feishuMessage && !feishuMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(feishuMessage || "未连接")}</small>
+      <small id="feishu-config-message" class="qq-config-message ${feishuMessage && !feishuMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(presentBotStatusDetail(feishuMessage, botStatusIdentifiers()) || "未连接")}</small>
 
       <div class="settings-page-actions settings-page-actions--split">
         <button id="feishu-remove-config" class="settings-secondary" type="button" ${feishuSaving || !account ? "disabled" : ""}>移除当前账号</button>
@@ -2627,7 +3742,7 @@ function renderFeishuSettings(settings: PetSettings): string {
 function renderDingTalkSettings(settings: PetSettings): string {
   const account = settings.dingtalkAccounts.find((item) => item.id === settings.activeDingTalkAccountId) ?? settings.dingtalkAccounts[0];
   const status = dingtalkStatus ? channelStateLabel(dingtalkStatus) : account ? "已保存" : "未配置";
-  const connectionDetail = dingtalkStatus?.detail ?? (account ? "账号已保存，等待连接" : "填写凭据后连接钉钉 Stream");
+  const connectionDetail = dingtalkStatus ? presentChannelDetail(dingtalkStatus) : (account ? "账号已保存，等待连接" : "填写凭据后连接钉钉 Stream");
   const reconnectDisabled = !dingtalkStatus || dingtalkStatus.state === "connecting" || dingtalkStatus.state === "reconnecting";
   return `
     <div class="settings-page settings-page--dingtalk">
@@ -2665,13 +3780,15 @@ function renderDingTalkSettings(settings: PetSettings): string {
 
       <div class="settings-section-title">应用凭据</div>
       <section class="agent-detail-form">
-        <label class="agent-detail-field"><span>本地显示名称</span><input data-dingtalk-config="displayName" value="${escapeHtml(dingtalkForm.displayName || account?.displayName || "")}" /></label>
-        <label class="agent-detail-field"><span>Client ID / AppKey</span><input data-dingtalk-config="clientId" value="${escapeHtml(dingtalkForm.clientId || account?.clientId || "")}" autocomplete="off" /></label>
+        <div class="agent-detail-field">
+          <label for="dingtalk-client-id">Client ID / AppKey</label>
+          ${renderBotIdentifierInput("dingtalk", dingtalkForm.id || account?.id || "new", "clientId", "dingtalk-client-id", "钉钉 Client ID / AppKey", dingtalkForm.clientId || account?.clientId || "")}
+        </div>
         <label class="agent-detail-field"><span>Client Secret / AppSecret</span><input data-dingtalk-config="clientSecret" type="password" value="${escapeHtml(dingtalkForm.clientSecret)}" autocomplete="new-password" /></label>
       </section>
       ${renderBotAgentBinding(settings, "dingtalk", account)}
       ${renderBotTaskNotificationSettings(settings, "dingtalk", account)}
-      <small id="dingtalk-config-message" class="qq-config-message ${dingtalkMessage && !dingtalkMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(dingtalkMessage || "未连接")}</small>
+      <small id="dingtalk-config-message" class="qq-config-message ${dingtalkMessage && !dingtalkMessage.includes("成功") ? "is-error" : ""}">${escapeHtml(presentBotStatusDetail(dingtalkMessage, botStatusIdentifiers()) || "未连接")}</small>
 
       <div class="settings-page-actions settings-page-actions--split">
         <button id="dingtalk-remove-config" class="settings-secondary" type="button" ${dingtalkSaving || !account ? "disabled" : ""}>移除当前账号</button>
@@ -2682,44 +3799,22 @@ function renderDingTalkSettings(settings: PetSettings): string {
   `;
 }
 
-function renderFirstUseGuide(): string {
-  if (!firstUseGuideVisible) return "";
-  return `
-    <section class="wechat-first-use-guide">
-      <div class="wechat-first-use-guide__copy">
-        <strong>第一次连接？</strong>
-      </div>
-      <div class="wechat-first-use-guide__actions">
-        <button class="settings-secondary" id="guide-qr-login" type="button">扫码添加 Bot</button>
-        <button class="settings-secondary" id="guide-help" type="button">查看帮助</button>
-      </div>
-      <button class="wechat-first-use-guide__dismiss" id="guide-dismiss" type="button">知道了</button>
-    </section>
-  `;
-}
-
 function renderWeChatAccounts(settings: PetSettings): string {
-  if (settings.wechatAccounts.length === 0) {
-    return `<div class="wechat-account-empty">暂无账号</div>`;
-  }
+  const account = settings.wechatAccounts.find((item) => item.id === settings.activeWeChatAccountId) ?? settings.wechatAccounts[0];
+  if (!account) return `<div class="wechat-account-list"><div class="wechat-account-empty">\u6682\u65e0\u8d26\u53f7</div></div>`;
+  const active = account.id === settings.activeWeChatAccountId;
+  const connected = active && wechatStatus.connected;
+  const loggedOut = active && !wechatStatus.connected && (wechatStatus.state === "logged-out" || (!settings.wechatEnabled && wechatStatus.state === "disconnected"));
+  const accountState = connected ? "\u5f53\u524d\u4f7f\u7528" : loggedOut ? "\u5df2\u9000\u51fa" : wechatStateLabel(wechatStatus.state);
+  const revealed = revealedWeChatIds.has(account.id);
   return `
     <div class="wechat-account-list">
-      ${settings.wechatAccounts.map((account) => {
-        const active = account.id === settings.activeWeChatAccountId;
-        const connected = active && wechatStatus.connected;
-        const loggedOut = active && !wechatStatus.connected && (wechatStatus.state === "logged-out" || (!settings.wechatEnabled && wechatStatus.state === "disconnected"));
-        const accountState = active ? connected ? "\u5f53\u524d\u4f7f\u7528" : loggedOut ? "\u5df2\u9000\u51fa" : wechatStateLabel(wechatStatus.state) : "\u5df2\u4fdd\u5b58-\u672a\u8fd0\u884c";
-
-        const revealed = revealedWeChatIds.has(account.id);
-        return `<div class="wechat-account-row ${connected ? "is-connected" : ""}">
-          <button class="wechat-account-row__select" type="button" data-wechat-account-id="${escapeHtml(account.id)}" ${connected || importingWeChat || loggingOutWeChat ? "disabled" : ""}>
-            <span class="wechat-account-row__dot"></span>
-            <span class="wechat-account-row__name" data-wechat-secret-value="${escapeHtml(account.displayName)}">${revealed ? escapeHtml(account.displayName) : "••••••••"}</span>
-            <span class="wechat-account-row__state">${accountState}</span>
-          </button>
-          <button class="wechat-account-row__visibility" type="button" data-reveal-wechat-id="${escapeHtml(account.id)}" aria-label="${revealed ? "隐藏" : "显示"} Bot 标识" title="${revealed ? "隐藏" : "显示"} Bot 标识" aria-pressed="${revealed ? "true" : "false"}">${renderWeChatVisibilityIcon(revealed)}</button>
-        </div>`;
-      }).join("")}
+      <div class="wechat-account-row ${connected ? "is-connected" : ""}">
+        <span class="wechat-account-row__dot"></span>
+        <span class="wechat-account-row__name" data-wechat-secret-value="${escapeHtml(account.displayName)}">${revealed ? escapeHtml(account.displayName) : "\u2022\u2022\u2022\u2022\u2022\u2022\u2022"}</span>
+        <span class="wechat-account-row__state">${accountState}</span>
+        <button class="wechat-account-row__visibility" type="button" data-reveal-wechat-id="${escapeHtml(account.id)}" aria-label="${revealed ? "\u9690\u85cf" : "\u663e\u793a"} Bot \u6807\u8bc6" title="${revealed ? "\u9690\u85cf" : "\u663e\u793a"} Bot \u6807\u8bc6" aria-pressed="${revealed ? "true" : "false"}">${renderWeChatVisibilityIcon(revealed)}</button>
+      </div>
     </div>
   `;
 }
@@ -2729,6 +3824,97 @@ function renderWeChatVisibilityIcon(revealed: boolean): string {
     return `<svg class="wechat-account-row__visibility-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.7A11.3 11.3 0 0 1 12 6.5c6.3 0 9.8 5.5 9.8 5.5a18.5 18.5 0 0 1-3.5 3.9"/><path d="M6.2 8.1C3.6 9.8 2.2 12 2.2 12s3.5 5.5 9.8 5.5c1 0 1.9-.1 2.7-.4"/></svg>`;
   }
   return `<svg class="wechat-account-row__visibility-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.2 12s3.5-5.5 9.8-5.5 9.8 5.5 9.8 5.5-3.5 5.5-9.8 5.5S2.2 12 2.2 12Z"/><circle cx="12" cy="12" r="2.6"/></svg>`;
+}
+
+const BOT_IDENTIFIER_MASK = "••••••••";
+type BotIdentifierPlatform = "qq" | "feishu" | "dingtalk";
+
+function botIdentifierVisibilityKey(platform: BotIdentifierPlatform, accountKey: string, field: string): string {
+  return `${platform}:${accountKey}:${field}`;
+}
+
+function renderBotIdentifierToggle(key: string, label: string, revealed: boolean): string {
+  const action = revealed ? "隐藏" : "显示";
+  return `<button class="bot-identifier-toggle" type="button" data-toggle-bot-identifier="${escapeHtml(key)}" data-bot-identifier-label="${escapeHtml(label)}" aria-label="${action}${escapeHtml(label)}" title="${action}${escapeHtml(label)}" aria-pressed="${revealed ? "true" : "false"}">${renderWeChatVisibilityIcon(revealed)}</button>`;
+}
+
+function renderBotIdentifierInput(
+  platform: BotIdentifierPlatform,
+  accountKey: string,
+  field: "appId" | "clientId",
+  inputId: string,
+  label: string,
+  value: string,
+): string {
+  const key = botIdentifierVisibilityKey(platform, accountKey, field);
+  const revealed = revealedBotIdentifiers.has(key);
+  const platformAttribute = platform === "dingtalk" ? "data-dingtalk-config" : `data-${platform}-config`;
+  return `<div class="bot-identifier-input-row"><input id="${escapeHtml(inputId)}" ${platformAttribute}="${field}" data-bot-identifier-input="${escapeHtml(key)}" type="${revealed ? "text" : "password"}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" />${renderBotIdentifierToggle(key, label, revealed)}</div>`;
+}
+
+function renderBotIdentifierSummary(
+  platform: BotIdentifierPlatform,
+  qrIdentity: string,
+  field: string,
+  label: string,
+  value: string,
+): string {
+  const key = botIdentifierVisibilityKey(platform, `qr-${qrIdentity}-${value}`, field);
+  const revealed = revealedBotIdentifiers.has(key);
+  return `<div class="wechat-qr-login__account bot-identifier-summary"><span class="bot-identifier-summary__label">${escapeHtml(label)}:</span><span class="bot-identifier-summary__value" data-bot-identifier-value="${escapeHtml(key)}" data-bot-identifier-raw="${escapeHtml(value)}">${revealed ? escapeHtml(value) : BOT_IDENTIFIER_MASK}</span>${renderBotIdentifierToggle(key, `${platform.toUpperCase()} ${label}`, revealed)}</div>`;
+}
+
+function toggleBotIdentifierVisibility(button: HTMLButtonElement, clickEvent: MouseEvent): void {
+  const key = button.dataset.toggleBotIdentifier;
+  if (!key) return;
+  const revealed = !revealedBotIdentifiers.has(key);
+  if (revealed) revealedBotIdentifiers.add(key);
+  else revealedBotIdentifiers.delete(key);
+
+  const input = button.closest<HTMLElement>(".bot-identifier-input-row")
+    ?.querySelector<HTMLInputElement>("[data-bot-identifier-input]");
+  if (input) {
+    const pointerSelection = clickEvent.detail > 0 ? botIdentifierPointerSelections.get(button) : undefined;
+    botIdentifierPointerSelections.delete(button);
+    const restorePointerSelection = Boolean(pointerSelection
+      && pointerSelection.input === input
+      && pointerSelection.key === key
+      && pointerSelection.value === input.value
+      && input.isConnected);
+    const wasFocused = restorePointerSelection || document.activeElement === input;
+    const selectionStart = restorePointerSelection ? pointerSelection!.start : input.selectionStart;
+    const selectionEnd = restorePointerSelection ? pointerSelection!.end : input.selectionEnd;
+    const selectionDirection = restorePointerSelection ? pointerSelection!.direction : input.selectionDirection;
+    input.type = revealed ? "text" : "password";
+    if (wasFocused) {
+      input.focus({ preventScroll: true });
+      if (selectionStart !== null && selectionEnd !== null) {
+        input.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none");
+      }
+    }
+    if (restorePointerSelection && selectionStart !== null && selectionEnd !== null) {
+      const snapshot = pointerSelection!;
+      window.requestAnimationFrame(() => {
+        const currentInput = button.closest<HTMLElement>(".bot-identifier-input-row")
+          ?.querySelector<HTMLInputElement>("[data-bot-identifier-input]");
+        if (button.isConnected && currentInput === snapshot.input && snapshot.input.value === snapshot.value
+          && button.dataset.toggleBotIdentifier === snapshot.key && document.activeElement === snapshot.input) {
+          snapshot.input.setSelectionRange(snapshot.start!, snapshot.end!, snapshot.direction ?? "none");
+        }
+      });
+    }
+  }
+
+  const valueElement = button.closest<HTMLElement>(".bot-identifier-summary")
+    ?.querySelector<HTMLElement>("[data-bot-identifier-value]");
+  if (valueElement) valueElement.textContent = revealed ? valueElement.dataset.botIdentifierRaw ?? "" : BOT_IDENTIFIER_MASK;
+
+  const label = button.dataset.botIdentifierLabel ?? "Bot 标识";
+  const action = revealed ? "隐藏" : "显示";
+  button.setAttribute("aria-label", `${action}${label}`);
+  button.setAttribute("title", `${action}${label}`);
+  button.setAttribute("aria-pressed", String(revealed));
+  button.innerHTML = renderWeChatVisibilityIcon(revealed);
 }
 
 function isQrLoginActive(): boolean {
@@ -2745,7 +3931,7 @@ function renderWeChatQrLogin(): string {
   return `
     <div class="wechat-qr-login" data-status="${qrLoginState.status}">
       ${showQr ? `<img class="wechat-qr-login__image" src="${escapeHtml(qrLoginState.qrDataUrl ?? "")}" alt="微信 Bot 二维码" />` : ""}
-      <div class="wechat-qr-login__detail">${escapeHtml(qrLoginState.detail)}</div>
+      <div class="wechat-qr-login__detail">${escapeHtml(presentBotStatusDetail(qrLoginState.detail, botStatusIdentifiers([qrLoginState.accountId]), qrLoginState.status === "confirmed" ? "connected" : undefined))}</div>
       ${qrLoginState.accountId ? `<div class="wechat-qr-login__account"><span data-wechat-secret-value="${escapeHtml(qrLoginState.accountId)}">Bot：${qrAccountRevealed ? escapeHtml(qrLoginState.accountId) : "••••••••"}</span><button class="wechat-account-row__visibility" type="button" data-reveal-wechat-id="${escapeHtml(qrAccountKey)}" aria-label="${qrAccountRevealed ? "隐藏" : "显示"} Bot 标识" title="${qrAccountRevealed ? "隐藏" : "显示"} Bot 标识" aria-pressed="${qrAccountRevealed ? "true" : "false"}">${renderWeChatVisibilityIcon(qrAccountRevealed)}</button></div>` : ""}
       ${showCancel
         ? `<button id="wechat-qr-cancel" class="settings-secondary" type="button">取消扫码</button>`
@@ -2779,8 +3965,8 @@ function renderQQQrLogin(): string {
   return `
     <div class="wechat-qr-login qq-qr-login" data-status="${qqQrLoginState.status}">
       ${qqQrLoginState.qrDataUrl ? `<img class="wechat-qr-login__image" src="${escapeHtml(qqQrLoginState.qrDataUrl)}" alt="QQ Bot 二维码" />` : ""}
-      <div class="wechat-qr-login__detail">${escapeHtml(qqQrLoginState.detail)}</div>
-      ${qqQrLoginState.appId ? `<div class="wechat-qr-login__account">AppID：${escapeHtml(qqQrLoginState.appId)}</div>` : ""}
+      <div class="wechat-qr-login__detail">${escapeHtml(presentBotStatusDetail(qqQrLoginState.detail, botStatusIdentifiers([qqQrLoginState.appId]), qqQrLoginState.status === "confirmed" ? "connected" : undefined))}</div>
+      ${qqQrLoginState.appId ? renderBotIdentifierSummary("qq", String(qqQrVisibilityGeneration), "appId", "AppID", qqQrLoginState.appId) : ""}
       ${showCancel
         ? `<button id="qq-qr-cancel" class="settings-secondary" type="button">取消扫码</button>`
         : showDismiss
@@ -2819,8 +4005,8 @@ function renderFeishuQrLogin(): string {
   return `
     <div class="wechat-qr-login feishu-qr-login" data-status="${feishuQrLoginState.status}">
       ${feishuQrLoginState.qrDataUrl ? `<img class="wechat-qr-login__image" src="${escapeHtml(feishuQrLoginState.qrDataUrl)}" alt="飞书 Bot 二维码" />` : ""}
-      <div class="wechat-qr-login__detail">${escapeHtml(feishuQrLoginState.detail)}</div>
-      ${feishuQrLoginState.appId ? `<div class="wechat-qr-login__account">AppID：${escapeHtml(feishuQrLoginState.appId)}</div>` : ""}
+      <div class="wechat-qr-login__detail">${escapeHtml(presentBotStatusDetail(feishuQrLoginState.detail, botStatusIdentifiers([feishuQrLoginState.appId]), feishuQrLoginState.status === "confirmed" ? "connected" : undefined))}</div>
+      ${feishuQrLoginState.appId ? renderBotIdentifierSummary("feishu", String(feishuQrVisibilityGeneration), "appId", "AppID", feishuQrLoginState.appId) : ""}
       ${showCancel
         ? `<button id="feishu-qr-cancel" class="settings-secondary" type="button">取消扫码</button>`
         : showDismiss
@@ -2850,23 +4036,25 @@ function renderAgentCard(config: AgentConfig, settings: PetSettings | null = dra
   const preserveCcSwitchConfig = zeroTokenActive && Boolean(currentConfig);
   return `
     <div class="agent-card-shell ${preserveCcSwitchConfig ? "agent-card-shell--preserved" : ""}">
-      <button class="agent-card__remove" data-remove-agent-card="${escapeHtml(config.id)}" type="button" aria-label="${escapeHtml(preserveCcSwitchConfig ? `${config.displayName} 的 CCS 配置在 Zero Token 开启时保留` : `从桌宠中移除 ${config.displayName}`)}" title="${escapeHtml(preserveCcSwitchConfig ? "Zero Token 开启时保留 CCS 配置" : "从桌宠中移除 Agent 卡片")}" ${preserveCcSwitchConfig ? "disabled" : ""}>${preserveCcSwitchConfig ? "保留" : "移除"}</button>
-      <div class="agent-card-column">
-        <article class="agent-card" aria-label="${escapeHtml(config.displayName)}" style="${cardAccent ? `--agent-card-accent:${cardAccent};` : ""}">
-          <span class="agent-card__icon ${agentIconClass(config)}" aria-hidden="true">${agentIconMarkup(config)}</span>
-          <span class="agent-card__copy">
-            <strong>${escapeHtml(config.displayName)}</strong>
-            <small class="agent-card__meta">${escapeHtml(agentCardMeta(config, settings))}</small>
-          </span>
-          <span class="agent-card__badges">
-            <span class="agent-card__badge agent-card__badge--support">${agentExecutionLabel(config)}</span>
-          </span>
-        </article>
-      </div>
-      <button class="agent-card__detail" data-open-agent-detail="${escapeHtml(config.id)}" type="button" aria-label="查看 ${escapeHtml(config.displayName)} 详情">详情</button>
+      <article class="agent-card" aria-label="${escapeHtml(config.displayName)}" style="${cardAccent ? "--agent-card-accent:" + cardAccent + ";" : ""}">
+        <span class="agent-card__icon ${agentIconClass(config)}" aria-hidden="true">${agentIconMarkup(config)}</span>
+        <span class="agent-card__copy">
+          <strong>${escapeHtml(config.displayName)}</strong>
+          <small class="agent-card__meta">${escapeHtml(agentCardMeta(config, settings))}</small>
+        </span>
+        <span class="agent-card__badges">
+          <span class="agent-card__badge agent-card__badge--support">${agentExecutionLabel(config)}</span>
+        </span>
+        <button class="agent-card__detail" data-open-agent-detail="${escapeHtml(config.id)}" type="button" aria-label="查看 ${escapeHtml(config.displayName)} 详情">详情</button>
+        <button class="agent-card__remove" data-remove-agent-card="${escapeHtml(config.id)}" type="button" aria-label="${escapeHtml(preserveCcSwitchConfig ? config.displayName + " 的 CCS 配置在 Zero Token 开启时保留" : "从桌宠中移除 " + config.displayName)}" title="${escapeHtml(preserveCcSwitchConfig ? "Zero Token 开启时保留 CCS 配置" : "从桌宠中移除 Agent 卡片")}" ${preserveCcSwitchConfig ? "disabled" : ""}>
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 4v5m4-5v5" /></svg>
+        </button>
+      </article>
     </div>
   `;
-}// CC Switch status is kept for the explicit Agent-page import flow.
+}
+
+// CC Switch status is kept for the explicit Agent-page import flow.
 // CC Switch is synchronized to discovered local Agents; it is not an Agent-card import UI.
 const AGENT_PERMISSION_LABELS: Record<AgentCapabilityPermission, string> = {
   allow: "允许",
@@ -2931,19 +4119,6 @@ function zeroTokenRuntimeStatusLabel(status: ZeroTokenProviderStatus["status"]):
   return "⚪ 未启动";
 }
 
-function agentModelProvider(config: AgentConfig): AgentModelProvider {
-  if (config.modelProvider) return config.modelProvider;
-  if (config.ccSwitchCurrentConfig) return "ccs";
-  return "api";
-}
-
-function agentModelProviderLabel(provider: AgentModelProvider): string {
-  if (provider === "zerotoken") return "Zero Token Web";
-  if (provider === "ccs") return "CCS";
-  if (provider === "deepseek") return "DeepSeek API";
-  return "API Key";
-}
-
 function renderZeroTokenCard(settings: PetSettings): string {
   const zeroToken = settings.zeroToken;
   const status = zeroTokenStatus?.status ?? "stopped";
@@ -2953,13 +4128,11 @@ function renderZeroTokenCard(settings: PetSettings): string {
     ["claude-web", "Claude Web"],
     ["gemini-web", "Gemini Web"],
   ] as const;
-  const providerName = providers.find(([id]) => id === selectedProvider)?.[1] || selectedProvider;
   return `
     <section id="zero-token-card" class="zero-token-card" aria-label="Zero Token 模式">
       <div class="zero-token-card__header">
         <div class="zero-token-card__copy">
           <strong>Zero Token</strong>
-          <small>通过独立网页登录使用网页模型，无需 API Key</small>
         </div>
         <label class="cute-switch zero-token-card__switch" title="切换 Zero Token 模式">
           <input id="zero-token-enabled" data-setting="zeroTokenEnabled" type="checkbox" ${zeroToken.enabled ? "checked" : ""} />
@@ -2968,21 +4141,132 @@ function renderZeroTokenCard(settings: PetSettings): string {
         <span id="zero-token-mode-label" class="zero-token-card__mode">${zeroToken.enabled ? "ON" : "OFF"}</span>
       </div>
       <p id="zero-token-status" class="zero-token-card__status">${escapeHtml(zeroTokenRuntimeStatusLabel(status))} · ${escapeHtml(zeroTokenStatusText(settings))}</p>
+      <label class="zero-token-card__mode-toggle">
+        <span>网页逆向</span>
+        <input type="checkbox" data-zero-token-field="mode" aria-label="启用网页逆向模式；关闭时只聊天" ${zeroToken.mode === "webpage-reverse" ? "checked" : ""} />
+      </label>
       <div class="zero-token-card__settings">
-        <label><span>Provider</span><select data-zero-token-field="provider" aria-label="选择 Zero Token Provider">${providers.map(([id, name]) => `<option value="${id}" ${selectedProvider === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>
-        <div class="zero-token-card__runtime-meta"><span>Provider：${escapeHtml(zeroTokenStatus?.providerName || providerName)}</span><span>状态：${escapeHtml(zeroTokenRuntimeStatusLabel(status))}</span></div>
+        <label class="zero-token-card__provider"><span>Provider</span><select data-zero-token-field="provider" aria-label="选择 Zero Token Provider">${providers.map(([id, name]) => `<option value="${id}" ${selectedProvider === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>
         <div class="zero-token-card__actions">
           <button id="zero-token-check" class="settings-secondary settings-secondary--compact" type="button" ${zeroTokenStatusLoading ? "disabled" : ""}>${zeroTokenStatusLoading ? "检测中…" : "检测登录状态"}</button>
           <button id="zero-token-login" class="settings-secondary settings-secondary--compact" type="button" ${zeroTokenStatusLoading ? "disabled" : ""}>${status === "ready" ? "重新登录" : "网页登录"}</button>
           <button id="zero-token-logout" class="settings-secondary settings-secondary--compact" type="button" ${status === "ready" ? "" : "disabled"}>退出登录</button>
         </div>
       </div>
-      <small id="zero-token-hint" class="zero-token-card__hint" ${zeroToken.enabled ? "" : "hidden"}>启用后 Agent 使用所选网页 Provider；关闭后原 API/CCS 配置仍会恢复。</small>
+      <small id="zero-token-hint" class="zero-token-card__hint" ${zeroToken.enabled && zeroToken.mode === "webpage-reverse" ? "" : "hidden"}>网页逆向会尽力调用当前 Agent 的实际工具能力；受 Agent、工具与网页结构限制，可能不可行或不稳定，无法使用时会明确提示。</small>
     </section>
   `;
 }
+
+function balanceQuotaEntryValue(entry: BalanceQuotaSnapshot["entries"][number]): string {
+  return balanceQuotaDisplayValue(entry);
+}
+
+function renderBalanceQuotaEntry(entry: BalanceQuotaSnapshot["entries"][number]): string {
+  const windowKind = entry.durationSeconds === 18_000 ? "five-hour" : entry.durationSeconds === 604_800 ? "seven-day" : undefined;
+  const label = escapeHtml(balanceQuotaDisplayLabel(entry));
+  const dailyUsage = balanceQuotaHasDailyUsage(entry);
+  const labelIcon = windowKind
+    ? `<span class="balance-quota-panel__period-icon" aria-hidden="true">${balanceQuotaInlineIcon(windowKind === "five-hour" ? "clock" : "calendar")}</span>`
+    : dailyUsage ? `<span class="balance-quota-panel__daily-icon" aria-hidden="true">${balanceQuotaInlineIcon("chart")}</span>` : "";
+  const countdown = balanceQuotaResetCountdown(entry.resetAt);
+  const reset = countdown ? `<small class="balance-quota-panel__reset" title="额度重置倒计时"><span class="balance-quota-panel__reset-icon" aria-hidden="true">${balanceQuotaInlineIcon("clock")}</span><span class="balance-quota-panel__reset-text">${escapeHtml(countdown)}</span></small>` : "";
+  const usageLevel = balanceQuotaUsageLevel(entry);
+  const dayBalance = balanceQuotaDayBalanceText(entry);
+  const amount = dayBalance ? `<small class="balance-quota-panel__amount"><span class="balance-quota-panel__amount-divider" aria-hidden="true"></span><span class="balance-quota-panel__amount-text">${escapeHtml(dayBalance)}</span></small>` : "";
+  const content = `<span class="balance-quota-panel__label" title="${label}"${windowKind ? ` data-window-kind="${windowKind}"` : ""}>${labelIcon}<span class="balance-quota-panel__label-text">${label}</span></span><strong${usageLevel ? ` data-usage-level="${usageLevel}"` : ""}><span class="balance-quota-panel__value-text">${escapeHtml(balanceQuotaEntryValue(entry))}</span>${amount}</strong>${reset}`;
+  const dayDetail = balanceQuotaDayDetailText(entry);
+  const rowTitle = dayDetail ? ` title="${escapeHtml(dayDetail)}"` : "";
+  const bandPercent = balanceQuotaBandPercent(entry);
+  if (bandPercent !== undefined) {
+    const bandKind = balanceQuotaBandKind(entry);
+    const amountRow = bandKind === "balance" && entry.unit?.trim() !== "%";
+    return `<div class="balance-quota-panel__row balance-quota-panel__row--window${dailyUsage ? " balance-quota-panel__row--daily" : ""}${amountRow ? " balance-quota-panel__row--amount" : ""}"${rowTitle}><div class="balance-quota-panel__row-main">${content}</div><div class="balance-quota-panel__progress balance-quota-panel__progress--window" role="progressbar" aria-label="${label}占比" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bandPercent.toFixed(2)}" data-window-kind="${bandKind}"><span style="width:${bandPercent.toFixed(2)}%"></span></div></div>`;
+  }
+  return `<div class="balance-quota-panel__row${dailyUsage ? " balance-quota-panel__row--daily" : ""}"${rowTitle}>${content}</div>`;
+}
+
+function balanceQuotaStateLabel(snapshot: BalanceQuotaSnapshot | null): string {
+  if (!snapshot) return "尚未查询";
+  if (snapshot.state === "loading") return "正在查询";
+  if (snapshot.state === "success") return "";
+  if (snapshot.state === "expired") return "缓存已过期";
+  if (snapshot.state === "stale") return "更新失败 · 显示上次结果";
+  if (snapshot.state === "unsupported") return "未接入查询";
+  if (snapshot.state === "error") return "查询失败";
+  return "尚未查询";
+}
+
+const BALANCE_QUOTA_INTERVAL_OPTIONS: Array<{ minutes: number; label: string }> = [
+  { minutes: 0, label: "跟随 Provider" },
+  { minutes: 5, label: "5 分钟" },
+  { minutes: 15, label: "15 分钟" },
+  { minutes: 30, label: "30 分钟" },
+  { minutes: 60, label: "1 小时" },
+  { minutes: 360, label: "6 小时" },
+];
+
+function renderBalanceQuotaIntervalControl(settings: PetSettings): string {
+  const current = settings.balanceQuotaAutoQueryMinutes ?? 0;
+  // The preset select is a shortcut, never the source of truth: the number input below holds
+  // the actual value, so any minute count can be typed. A stored value that matches no preset
+  // selects "自定义" rather than silently disagreeing with what main is scheduling.
+  const isPreset = BALANCE_QUOTA_INTERVAL_OPTIONS.some((option) => option.minutes === current);
+  return [
+    '<div class="setting-card-compact setting-card-compact--static balance-quota-panel__interval">',
+    '  <span class="setting-card__copy"><strong>自动查询间隔</strong></span>',
+    '  <div class="balance-quota-panel__interval-controls">',
+    '    <select data-balance-quota-interval-preset class="agent-select" aria-label="自动查询间隔预设">',
+    ...BALANCE_QUOTA_INTERVAL_OPTIONS.map((option) => `<option value="${option.minutes}"${option.minutes === current ? " selected" : ""}>${option.label}</option>`),
+    `      <option value="custom"${isPreset ? "" : " selected"}>自定义…</option>`,
+    '    </select>',
+    // Not type=number: a spinner invites accidental wheel changes on a value that controls
+    // network calls. inputmode keeps the numeric keypad on touch without the stepper.
+    `    <input data-setting="balanceQuotaAutoQueryMinutes" class="balance-quota-panel__interval-input" inputmode="numeric" autocomplete="off" aria-label="自定义自动查询间隔（分钟）" value="${current}" />`,
+    '    <span class="balance-quota-panel__interval-unit">分钟</span>',
+    '  </div>',
+    '</div>',
+  ].join("");
+}
+
+function renderBalanceQuotaPanel(settings: PetSettings): string {
+  const snapshot = balanceQuotaSnapshot;
+  const fetchedAt = snapshot?.fetchedAt ? new Date(snapshot.fetchedAt).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "暂无成功查询";
+  return `
+    <details id="balance-quota-panel" class="balance-quota-panel" ${settings.showBalanceQuota ? "open" : ""}>
+      <summary><span><strong>用量与余额</strong></span></summary>
+      <label class="setting-card-compact setting-card-compact--static balance-quota-panel__toggle"><span class="setting-card__copy"><strong>显示桌宠用量</strong></span><span class="cute-switch"><input data-setting="showBalanceQuota" type="checkbox" ${settings.showBalanceQuota ? "checked" : ""} /><span class="cute-switch__track"></span></span></label>
+      ${renderBalanceQuotaIntervalControl(settings)}
+      <section id="balance-quota-providers" class="balance-quota-provider-list" aria-label="Bot 额度">
+        ${renderBalanceQuotaProviders()}
+      </section>
+      <div class="balance-quota-panel__footer"><small>上次成功：${escapeHtml(fetchedAt)}</small><button id="refresh-balance-quota" class="settings-secondary settings-secondary--compact" type="button" ${balanceQuotaRefreshing ? "disabled" : ""}>${balanceQuotaRefreshing ? "查询中…" : "刷新用量"}</button></div>
+    </details>
+  `;
+}
+
+function renderBalanceQuotaProviders(): string {
+  if (!balanceQuotaProviderSnapshots.length) {
+    return `<p class="balance-quota-panel__empty">当前没有已启用的 Bot 用量目标</p>`;
+  }
+  return balanceQuotaProviderSnapshots.map(({ botLabel, agentName, providerName, model, snapshot }) => {
+    const caption = providerName || agentName || "Provider";
+    const metadata = [`Agent ${agentName}`, providerName, model].filter(Boolean).join(" · ");
+    const iconUrl = balanceQuotaChannelIconUrl(botLabel);
+    const noEntries = !balanceQuotaHasData(snapshot);
+    const stateTitle = snapshot.detail;
+    return `
+    <article class="balance-quota-provider-list__item" data-balance-state="${snapshot.state}">
+      <header>${iconUrl ? `<img class="balance-quota-provider-list__icon" src="${escapeHtml(iconUrl)}" alt="" aria-hidden="true" draggable="false" />` : ""}<strong>${escapeHtml(botLabel)}</strong><span class="balance-quota-provider-list__channels" title="${escapeHtml(metadata || providerName || "")}">（${escapeHtml(caption)}）</span><span class="balance-quota-panel__state" data-balance-state="${snapshot.state}" title="${escapeHtml(stateTitle)}">${escapeHtml(balanceQuotaStateLabel(snapshot))}</span></header>
+      ${noEntries ? (snapshot.state === "success" || snapshot.state === "expired" ? `<p class="balance-quota-panel__empty">暂无额度</p>` : "") : `<div class="balance-quota-panel__detail">${balanceQuotaVisibleEntries(snapshot).map(renderBalanceQuotaEntry).join("")}</div>`}
+    </article>
+  `;
+  }).join("");
+}
+
 function renderAgents(settings: PetSettings): string {
   const configs = cardAgentConfigs(settings);
+  const importButtonState = ccSwitchImportButtonState(settings);
   return `
     <div class="settings-page settings-page--agents">
       <div class="settings-title-row">
@@ -2996,7 +4280,6 @@ function renderAgents(settings: PetSettings): string {
       <section class="agent-permission-control" aria-label="Agent 权限级别">
         <div class="agent-permission-control__copy">
           <strong>Agent 权限级别</strong>
-          <small>统一应用到各机器人绑定的 Agent</small>
         </div>
         <select data-setting="agentAccessMode" class="agent-select" aria-label="选择 Agent 权限级别">
           <option value="read-only" ${agentAccessMode(settings) === "read-only" ? "selected" : ""}>只读</option>
@@ -3005,19 +4288,21 @@ function renderAgents(settings: PetSettings): string {
         </select>
       </section>
 
+      ${renderBalanceQuotaPanel(settings)}
       ${renderZeroTokenCard(settings)}
 
       <section class="agent-directory">
         <div class="agent-page-toolbar">
-          <div>
+          <div class="agent-directory__heading">
             <div class="settings-section-title">已加入的 Agent</div>
-            <small class="agent-directory__hint">${configs.length} 个已加入</small>
+            <span class="agent-directory__count">${configs.length} 个已加入</span>
           </div>
           <div class="agent-page-toolbar__actions">
-            <button id="open-agent-add" class="settings-secondary settings-secondary--compact" type="button">＋ 添加</button>
-            <button id="import-ccswitch-agents" class="settings-secondary settings-secondary--compact" type="button" ${ccSwitchImportButtonState(settings).disabled ? "disabled" : ""}>${escapeHtml(ccSwitchImportButtonState(settings).label)}</button>
+            <button id="open-agent-add" class="settings-secondary settings-secondary--compact agent-directory__add-button" type="button"><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg><span>添加</span></button>
+            <button id="import-ccswitch-agents" class="settings-secondary settings-secondary--compact" type="button" title="${escapeHtml(importButtonState.label)}" aria-label="${escapeHtml(importButtonState.label)}" ${importButtonState.disabled ? "disabled" : ""}><svg aria-hidden="true" focusable="false" viewBox="0 0 20 20"><path d="M5 14.5a3.5 3.5 0 0 1-.3-7A5.2 5.2 0 0 1 14.8 6a4.2 4.2 0 0 1 .5 8.4H12"/><path d="M10 17V9.5m0 0L7.5 12m2.5-2.5 2.5 2.5"/></svg><span class="agent-directory__import-label">${escapeHtml(importButtonState.label)}</span></button>
           </div>
         </div>
+        <p id="ccswitch-sync-feedback" class="agent-directory__feedback" role="status" aria-live="polite" hidden></p>
         <section id="agent-card-list" class="agent-list">
           ${configs.map((config) => renderAgentCard(config, settings)).join("") || `<div class="agent-list-empty">暂无 Agent</div>`}
         </section>
@@ -3065,14 +4350,140 @@ function renderAgentAdd(): string {
   `;
 }
 
+function renderAgentDetailModelOptions(config: AgentConfig): AgentModelOption[] {
+  const byId = new Map<string, AgentModelOption>();
+  for (const option of [...(config.modelOptions ?? []), ...agentModelOptions]) byId.set(option.modelId.toLowerCase(), option);
+  const selectedModelId = config.selectedModelId?.trim();
+  if (selectedModelId && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(selectedModelId) && !byId.has(selectedModelId.toLowerCase())) {
+    byId.set(selectedModelId.toLowerCase(), {
+      id: agentModelOptionId(config.id, selectedModelId),
+      modelId: selectedModelId,
+      displayName: selectedModelId,
+      source: "manual",
+      isCurrentCcSwitch: false,
+      selected: true,
+      lastSeenAt: Date.now(),
+    });
+  }
+  return [...byId.values()].slice(0, 64);
+}
+
+function renderScreenCaptureDisplayCard(settings: PetSettings): string {
+  const preferredId = settings.screenCaptureDisplayId.trim();
+  const known = screenCaptureDisplays.some((display) => display.id === preferredId);
+  const options = screenCaptureDisplays.map((display) => {
+    const label = display.label || `Display ${display.id}`;
+    return `<option value="${escapeHtml(display.id)}" ${display.id === preferredId ? "selected" : ""}>${escapeHtml(label)}${display.primary ? " · primary" : ""}</option>`;
+  }).join("");
+  const unavailableOption = preferredId && !known
+    ? `<option value="${escapeHtml(preferredId)}" selected disabled>Unavailable display (${escapeHtml(preferredId)})</option>`
+    : "";
+  const detail = screenCaptureStatus?.displays.find((display) => display.id === preferredId)
+    ?? screenCaptureDisplays.find((display) => display.id === preferredId);
+  const metrics = detail
+    ? `DIP ${detail.bounds.x},${detail.bounds.y} · ${detail.bounds.width}×${detail.bounds.height}; work area ${detail.workArea.x},${detail.workArea.y} · ${detail.workArea.width}×${detail.workArea.height}; physical ${detail.pixelWidth}×${detail.pixelHeight}px; scale ${detail.scaleFactor}×.`
+    : screenCaptureDisplays.length
+      ? screenCaptureDisplays.map((display) => `${display.label || `Display ${display.id}`} (${display.id}): DIP ${display.bounds.x},${display.bounds.y} ${display.bounds.width}×${display.bounds.height}; work ${display.workArea.width}×${display.workArea.height}; physical ${display.pixelWidth}×${display.pixelHeight}px; scale ${display.scaleFactor}×`).join(" · ")
+      : "Display bounds are read in DIP; image dimensions are checked in physical pixels.";
+  const targetStatus = preferredId && !known
+    ? "The selected display is currently unavailable; capture will fail until it returns or you choose another display."
+    : !preferredId && screenCaptureStatus?.mode === "extended" && !screenCaptureStatus.targetAvailable
+      ? screenCaptureStatus.targetUnavailableReason
+      : !preferredId
+        ? "Automatic: use the sole display, or follow a fresh uniquely mapped Agent window on an extended desktop."
+        : "The selected display is explicit and will never silently switch to another display.";
+  return `<section class="screen-capture-card" aria-label="Screen capture display">
+    <div class="screen-capture-card__header"><div><span class="screen-capture-card__kicker">SCREEN CAPTURE</span><strong>截屏目标显示器</strong></div><span class="screen-capture-card__badge">${screenCaptureDisplays.length} active</span></div>
+    <label class="screen-capture-card__field"><span>目标显示器</span>
+      <select id="screen-capture-display" aria-label="截屏目标显示器">
+        <option value="" ${preferredId ? "" : "selected"}>Automatic</option>${unavailableOption}${options}
+      </select>
+      <small id="screen-capture-display-details">${escapeHtml(metrics)}</small>
+      <small id="screen-capture-display-status" role="status">${escapeHtml(targetStatus)}</small>
+    </label>
+  </section>`;
+}
+
+async function refreshScreenCaptureCard(): Promise<void> {
+  if (!draftSettings || currentPage !== "agent-detail") return;
+  const requestId = ++screenCaptureRequestSequence;
+  const agentId = agentDetailDraft?.id;
+  try {
+    const [displays, status] = await Promise.all([
+      api.screenCapture.listDisplays(),
+      api.screenCapture.getStatus(agentId),
+    ]);
+    if (requestId !== screenCaptureRequestSequence || currentPage !== "agent-detail" || !draftSettings) return;
+    screenCaptureDisplays = displays;
+    screenCaptureStatus = status;
+    const select = contentControl.querySelector<HTMLSelectElement>("#screen-capture-display");
+    if (!select) return;
+    const selectedId = draftSettings.screenCaptureDisplayId.trim();
+    const known = displays.some((display) => display.id === selectedId);
+    const unavailable = selectedId && !known ? new Option(`Unavailable display (${selectedId})`, selectedId) : null;
+    if (unavailable) unavailable.disabled = true;
+    const options = [
+      new Option("Automatic", ""),
+      ...(unavailable ? [unavailable] : []),
+      ...displays.map((display) => new Option(`${display.label || `Display ${display.id}`}${display.primary ? " · primary" : ""}`, display.id)),
+    ];
+    select.replaceChildren(...options);
+    select.value = selectedId;
+    const target = displays.find((display) => display.id === selectedId);
+    const details = contentControl.querySelector<HTMLElement>("#screen-capture-display-details");
+    if (details) {
+      details.textContent = target
+        ? `DIP bounds (${target.bounds.x}, ${target.bounds.y}, ${target.bounds.width}×${target.bounds.height}); work area (${target.workArea.x}, ${target.workArea.y}, ${target.workArea.width}×${target.workArea.height}); physical ${target.pixelWidth}×${target.pixelHeight}px; scale ${target.scaleFactor}×.`
+        : `Active displays: ${displays.map((display) => `${display.label || `Display ${display.id}`} (${display.id}) DIP ${display.bounds.x},${display.bounds.y} ${display.bounds.width}×${display.bounds.height}; work ${display.workArea.width}×${display.workArea.height}; physical ${display.pixelWidth}×${display.pixelHeight}px; scale ${display.scaleFactor}×`).join(" · ")}; primary id ${status.primaryDisplayId}.`;
+    }
+    const state = contentControl.querySelector<HTMLElement>("#screen-capture-display-status");
+    if (state) {
+      state.dataset.screenRefreshSequence = String(requestId);
+      state.textContent = selectedId && !known
+        ? "The selected display is unavailable. It remains selected and capture will fail closed until you choose an active display."
+        : selectedId
+          ? "This explicit target will not silently switch to another display."
+          : displays.length === 1
+            ? "Automatic target: the only active display."
+            : status.targetAvailable
+              ? `Automatic target: fresh Agent window on display ${status.targetDisplayId}. Recheck before capture.`
+              : status.targetUnavailableReason || "Choose a display or expose one Agent window uniquely.";
+    }
+    const badge = contentControl.querySelector<HTMLElement>(".screen-capture-card__badge");
+    if (badge) badge.textContent = `${displays.length} active · ${displays.length === 1 ? "single" : "extended"}`;
+  } catch {
+    if (requestId !== screenCaptureRequestSequence) return;
+    screenCaptureDisplays = [];
+    screenCaptureStatus = null;
+    const selectedId = draftSettings.screenCaptureDisplayId.trim();
+    const select = contentControl.querySelector<HTMLSelectElement>("#screen-capture-display");
+    if (select) {
+      const unavailable = selectedId ? new Option(`Unavailable display (${selectedId})`, selectedId) : null;
+      if (unavailable) unavailable.disabled = true;
+      select.replaceChildren(new Option("Automatic", ""), ...(unavailable ? [unavailable] : []));
+      select.value = selectedId;
+    }
+    const state = contentControl.querySelector<HTMLElement>("#screen-capture-display-status");
+    if (state) state.textContent = "Display metadata is unavailable. Capture target selection is not inferred.";
+    const details = contentControl.querySelector<HTMLElement>("#screen-capture-display-details");
+    if (details) details.textContent = "Current display bounds and physical image size could not be read.";
+    const badge = contentControl.querySelector<HTMLElement>(".screen-capture-card__badge");
+    if (badge) badge.textContent = "metadata unavailable";
+  }
+}
+
 function renderAgentDetail(): string {
  if (!agentDetailDraft) return `<div class="agent-detail-empty">未选择 Agent</div>`;
  const config = agentDetailDraft;
  const discovery = diagnosticDiscovery(config);
  const source = agentSourceLabel(config);
  const version = discovery?.version || diagnosticAgentRecord(config).command?.version || "待检查";
-  const selectedModelProvider = agentModelProvider(config);
-  const zeroRuntime = zeroTokenStatus?.runtimeProvider;
+ const dshPatchOwnsModel = agentUsesDshCustomPatch(config);
+ const managedCli = detailManagedCliAdapter(config);
+ const modelOptions = renderAgentDetailModelOptions(config);
+ const selectedModel = managedCli
+   ? config.selectedModelId?.trim() || config.model || ""
+   : config.selectedModelId?.trim() || selectedAgentModel(config)?.modelId || config.model || "";
   return `
     <div class="settings-page settings-page--agent-detail">
       <div class="settings-title-row">
@@ -3083,7 +4494,7 @@ function renderAgentDetail(): string {
         <span class="settings-save-state ${dirty ? "is-dirty" : ""}">${dirty ? "待统一保存" : "已保存"}</span>
       </div>
       <section class="agent-detail-summary" aria-label="Agent 基本信息">
-        <div class="agent-detail-summary__icon ${agentIconClass(config)}">${agentIconMarkup(config)}</div>
+        <div class="agent-detail-summary__icon agent-card__icon ${agentIconClass(config)}">${agentIconMarkup(config)}</div>
         <div class="agent-detail-summary__copy">
           <strong>${escapeHtml(config.displayName)}</strong>
           <small>${escapeHtml(config.command || "未发现可执行命令")} · ${escapeHtml(source)}</small>
@@ -3092,16 +4503,31 @@ function renderAgentDetail(): string {
         </div>
       </section>
 
-      <section class="agent-detail-form agent-model-provider" aria-label="模型来源">
-        <label class="agent-detail-field"><span>模型来源</span><select data-agent-model-provider="true" aria-label="选择模型来源">
-          <option value="api" ${selectedModelProvider === "api" ? "selected" : ""}>API Key</option>
-          <option value="ccs" ${selectedModelProvider === "ccs" ? "selected" : ""} ${config.ccSwitchCurrentConfig ? "" : "disabled"}>CCS${config.ccSwitchCurrentConfig ? "" : "（未绑定）"}</option>
-          <option value="deepseek" ${selectedModelProvider === "deepseek" ? "selected" : ""}>DeepSeek</option>
-          <option value="zerotoken" ${selectedModelProvider === "zerotoken" ? "selected" : ""}>Zero Token Web</option>
-        </select></label>
-        <small class="agent-model-provider__hint">当前：${escapeHtml(agentModelProviderLabel(selectedModelProvider))}</small>
-        ${selectedModelProvider === "zerotoken" ? `<div class="agent-model-provider__runtime"><strong>Zero Token Web</strong><span>${escapeHtml(zeroTokenRuntimeStatusLabel(zeroRuntime?.status ?? zeroTokenStatus?.status ?? "stopped"))}</span><span>Provider：${escapeHtml(zeroTokenStatus?.providerName || draftSettings?.zeroToken.provider || "未选择")}</span></div>` : ""}
-      </section>
+      ${managedCli ? `<section class="agent-detail-runtime-settings" aria-label="Agent 运行配置">
+        <label class="agent-detail-field">
+          <span>工作目录</span>
+          <span id="agent-working-directory" class="agent-working-directory-status">${config.workingDirectory?.trim() ? "已配置自定义工作目录" : "使用 Agent 默认工作目录"}</span>
+          <small>Agent 专属目录优先于渠道目录；未配置时使用应用为该 Agent 管理的目录。完整路径保留在主进程。</small>
+          <small class="agent-detail-runtime-note">${escapeHtml(managedCliExecutionHint(config))}</small>
+        </label>
+        <div class="agent-detail-field agent-detail-model-field">
+          <span>模型</span>
+          <div class="agent-detail-model-controls">
+            <select id="agent-model-options" aria-label="已发现的模型" ${dshPatchOwnsModel ? "disabled" : ""}>
+              <option value="">从本机模型目录选择…</option>
+              ${modelOptions.map((option) => `<option value="${escapeHtml(option.modelId)}" ${option.modelId === selectedModel ? "selected" : ""}>${escapeHtml(option.displayName)} · ${escapeHtml(agentModelSourceLabel(option.source))}</option>`).join("")}
+            </select>
+            <button id="refresh-agent-models" class="settings-secondary settings-secondary--compact" type="button" ${agentModelLoading || dshPatchOwnsModel ? "disabled" : ""}>${agentModelLoading ? "读取中…" : "刷新列表"}</button>
+          </div>
+          <input id="agent-model-id" type="text" value="${escapeHtml(dshPatchOwnsModel ? "" : selectedModel)}" placeholder="也可手动输入模型 ID" autocomplete="off" spellcheck="false" ${dshPatchOwnsModel ? "disabled" : ""} />
+          <small id="agent-model-message" role="status">${escapeHtml(dshPatchOwnsModel ? "检测到自定义 DSH --patch；模型由该 patch 管理，桌宠模型切换已禁用。" : agentModelMessage || (managedModelHint(config) || "刷新只读取本机 CLI 帮助或内置目录，不会发起模型请求。"))}</small>
+          ${dshPatchOwnsModel && config.selectedModelId ? `<button id="clear-agent-model" class="settings-secondary settings-secondary--compact" type="button">使用自定义 patch 的模型</button>` : ""}
+        </div>
+      </section>` : ""}
+
+      ${config.provider === "codex" ? renderCodexFiveHourSettings(config) : ""}
+
+      ${renderScreenCaptureDisplayCard(draftSettings!)}
 
       <section class="agent-test-panel ${agentTestOk ? "is-ok" : agentTestMessage ? "is-error" : ""}">
         <div><strong>命令检查</strong><small>${escapeHtml(agentTestMessage || "未检查")}</small></div>
@@ -3118,10 +4544,64 @@ function renderAgentDetail(): string {
       </section>
 
       <div class="settings-page-actions">
+        <button id="save-agent-detail" class="settings-secondary" type="button" ${saving ? "disabled" : ""}>${saving ? "保存中…" : "保存 Agent 设置"}</button>
         <button id="cancel-agent-detail" class="settings-secondary" type="button">取消</button>
       </div>
     </div>
   `;
+}
+
+function renderCodexFiveHourSettings(config: AgentConfig): string {
+  const monitor = config.codexFiveHourMonitorEnabled === true;
+  const autoContinue = config.codexFiveHourAutoContinue === true;
+  return `<section class="agent-detail-runtime-settings" aria-label="Codex 5 小时监测">
+    <div class="agent-detail-toggle-row">
+      <div class="agent-detail-toggle-copy">
+        <strong>5 小时额度监测</strong>
+        <small>本机 Codex 的 5 小时额度用尽后，在额度重置时通过已开启任务通知的机器人提醒，附上当前任务的工作区路径和桌面截图。</small>
+      </div>
+      <label class="cute-switch" aria-label="开启 Codex 5 小时额度监测">
+        <input type="checkbox" data-agent-setting="codexFiveHourMonitorEnabled" ${monitor ? "checked" : ""} />
+        <span class="cute-switch__track"></span>
+      </label>
+    </div>
+    <div class="agent-detail-toggle-row">
+      <div class="agent-detail-toggle-copy">
+        <strong>重置后自动继续</strong>
+        <small>到点后直接在该工作区恢复 Codex 并发送「继续」，不等待机器人回复。关闭时可在机器人会话中回复「继续」触发。</small>
+      </div>
+      <label class="cute-switch" aria-label="Codex 额度重置后自动继续">
+        <input type="checkbox" data-agent-setting="codexFiveHourAutoContinue" ${autoContinue ? "checked" : ""} ${monitor ? "" : "disabled"} />
+        <span class="cute-switch__track"></span>
+      </label>
+    </div>
+    <small>通知发送到已开启“任务通知”的机器人账号；需要先与该机器人有过会话。自动继续沿用该 Codex 会话原有的沙箱与审批策略，仅“允许工具”时可用。</small>
+  </section>`;
+}
+
+function managedModelHint(config: AgentConfig): string {
+  if (detailManagedCliAdapter(config) === "dsh") return "候选为本机 DSH 默认模型，不代表当前账户均可使用。";
+  if (detailManagedCliAdapter(config) === "codebuddy") return "候选由本机 CodeBuddy CLI 帮助输出生成。";
+  return "模型 ID 保存到此 Agent 配置；实际可用性由 Agent 账户决定。";
+}
+
+function managedCliExecutionHint(config: AgentConfig): string {
+  const adapter = detailManagedCliAdapter(config);
+  const settings = draftSettings;
+  if (!adapter || !settings) return "";
+  const mode = agentAccessMode(settings);
+  if (adapter === "dsh") {
+    return settings.agentPermissionPolicy === "chat-only"
+      ? "仅聊天时仍会加载 DSH profile 工具；访问模式强制只读，不代表工具清零。"
+      : `DSH headless 保留 profile 工具，权限模式为${agentAccessModeLabel(mode)}；文件与命令能力由 Harness 沙箱执行。`;
+  }
+  if (settings.agentPermissionPolicy === "chat-only" || mode === "read-only") {
+    return "仅聊天或只读模式会通过 CodeBuddy CLI 的空工具列表禁用内置工具。";
+  }
+  if (mode === "workspace-write") {
+    return "CodeBuddy CLI 无法证明仅限工作区写入，此模式下回复会失败关闭。";
+  }
+  return "完全权限会启用 CodeBuddy CLI 的跳过权限提示选项；只在你明确选择时使用。";
 }
 
 type CustomSelectParts = {
@@ -3151,8 +4631,24 @@ function syncCustomSelect(wrapper: HTMLElement): void {
   if (!parts) return;
   const { select, trigger, menu } = parts;
   const selectedOption = select.options[select.selectedIndex];
-  trigger.textContent = selectedOption?.textContent?.trim() || "请选择";
-  trigger.setAttribute("aria-label", select.getAttribute("aria-label") || trigger.textContent);
+  const fullLabel = selectedOption?.textContent?.trim() || "请选择";
+  const displayLabel = selectedOption?.dataset.displayLabel;
+  if (displayLabel) {
+    let label = trigger.querySelector<HTMLElement>(".custom-select__label");
+    if (!label) {
+      trigger.replaceChildren();
+      label = document.createElement("span");
+      label.className = "custom-select__label";
+      trigger.append(label);
+    }
+    label.textContent = displayLabel;
+    trigger.title = fullLabel;
+    trigger.setAttribute("aria-label", `${select.getAttribute("aria-label") || "选择选项"}：${fullLabel}`);
+  } else {
+    trigger.textContent = fullLabel;
+    trigger.removeAttribute("title");
+    trigger.setAttribute("aria-label", select.getAttribute("aria-label") || trigger.textContent);
+  }
   trigger.disabled = select.disabled;
   wrapper.dataset.disabled = String(select.disabled);
   trigger.setAttribute("aria-expanded", String(!menu.hidden));
@@ -3281,6 +4777,7 @@ function render(animate = true): void {
   const pageChanged = renderedPage !== currentPage;
   const shouldAnimatePage = animate && renderedPage !== null;
   applyTheme(draftSettings.theme);
+  settingsSurface?.classList.toggle("settings-card--about", currentPage === "about");
   // Keep full renders for page/data transitions; local interactions must use an update...View helper.
   destroyCustomSelectMenus();
   contentControl.innerHTML =
@@ -3296,14 +4793,14 @@ function render(animate = true): void {
         ? renderAgents(draftSettings)
       : currentPage === "agent-add"
          ? renderAgentAdd()
+      : currentPage === "project-hub"
+        ? renderProjectHubShell()
       : currentPage === "pet-styles"
          ? renderPetStylePage(draftSettings)
           : currentPage === "perception"
           ? renderPetPerceptionPage(draftSettings)
           : currentPage === "perception-detail"
           ? renderPerceptionDetailPage(draftSettings)
-          : currentPage === "perception-advanced"
-          ? renderPetPerceptionAdvancedPage(draftSettings)
          : currentPage === "memory"
          ? renderMemoryPage()
          : currentPage === "memory-all"
@@ -3324,6 +4821,18 @@ function render(animate = true): void {
            ? renderDingTalkSettings(draftSettings)
            : renderAgentDetail();
   enhanceCustomSelects(contentControl);
+  if (currentPage === "project-hub") {
+    projectHubView ??= new ProjectHubView(api.projectHub, (screen) => {
+      projectHubScreen = screen;
+      const label = screen === "project" ? "返回所有工程" : "返回设置主页";
+      backButtonControl.setAttribute("aria-label", label);
+      backButtonControl.title = label;
+    });
+    const projectRoot = contentControl.querySelector<HTMLElement>("[data-project-hub-root]");
+    if (projectRoot) projectHubView.attach(projectRoot);
+  } else {
+    projectHubView?.leave();
+  }
   settingsSurface!.dataset.settingsPage = currentPage;
   if (pageChanged) {
     // The settings card is the scroll container. A new page must always start
@@ -3331,21 +4840,22 @@ function render(animate = true): void {
     settingsSurface!.scrollTop = 0;
   }
   renderedPage = currentPage;
+  if (pageChanged && currentPage === "perception") void refreshLaunchAtStartupStatus();
   const page = contentControl.firstElementChild as HTMLElement | null;
   if (page && shouldAnimatePage) {
     page.classList.add("is-page-transitioning");
     window.setTimeout(() => page.classList.remove("is-page-transitioning"), 380);
   }
   backButtonControl.hidden = currentPage === "home";
-  const backLabel = currentPage === 'agent-detail' || currentPage === 'agent-add' || currentPage === 'pet-styles'
+  const backLabel = currentPage === 'project-hub' && projectHubScreen === 'project'
+    ? '返回所有工程'
+    : currentPage === 'agent-detail' || currentPage === 'agent-add' || currentPage === 'pet-styles'
     ? '返回 Agent 配置'
     : currentPage === 'appearance'
       ? '返回设置主页'
     : currentPage === 'personalization'
       ? '返回设置主页'
     : currentPage === 'perception-detail'
-      ? '返回桌宠感知'
-    : currentPage === 'perception-advanced'
       ? '返回桌宠感知'
     : currentPage === 'perception'
       ? '返回设置主页'
@@ -3373,6 +4883,7 @@ function render(animate = true): void {
   renderWeChatStatus();
   updateQQStatusView();
   updateFeishuStatusView();
+  if (currentPage === "agent-detail") void refreshScreenCaptureCard();
 }
 
 function updateSaveStateView(): void {
@@ -3380,7 +4891,7 @@ function updateSaveStateView(): void {
     ? contentControl.querySelector<HTMLElement>("#bot-task-notification-save-state")
     : contentControl.querySelector<HTMLElement>("#perception-auto-save-state, .settings-save-state");
   if (saveState) {
-    const perceptionPage = currentPage === "perception" || currentPage === "perception-detail" || currentPage === "perception-advanced";
+    const perceptionPage = currentPage === "perception" || currentPage === "perception-detail";
     saveState.classList.toggle("is-dirty", perceptionPage ? dirty || perceptionAutoSaveError : dirty);
     saveState.textContent = perceptionPage
       ? saving
@@ -3398,6 +4909,11 @@ function updateSaveStateView(): void {
     saveButton.disabled = saving || !dirty;
     saveButton.textContent = saving ? "正在保存…" : "保存全部";
   }
+  const agentSaveButton = contentControl.querySelector<HTMLButtonElement>("#save-agent-detail");
+  if (agentSaveButton) {
+    agentSaveButton.disabled = saving;
+    agentSaveButton.textContent = saving ? "保存中…" : "保存 Agent 设置";
+  }
 }
 
 function updateZeroTokenView(): void {
@@ -3412,15 +4928,13 @@ function updateZeroTokenView(): void {
   const mode = card.querySelector<HTMLElement>("#zero-token-mode-label");
   if (mode) mode.textContent = enabled ? "ON" : "OFF";
   const hint = card.querySelector<HTMLElement>("#zero-token-hint");
-  if (hint) hint.hidden = !enabled;
+  if (hint) hint.hidden = !enabled || draftSettings.zeroToken.mode !== "webpage-reverse";
   const status = card.querySelector<HTMLElement>("#zero-token-status");
   if (status) status.textContent = `${zeroTokenRuntimeStatusLabel(runtimeStatus)} · ${zeroTokenMessage || zeroTokenStatusText(draftSettings)}`;
   const provider = card.querySelector<HTMLSelectElement>("[data-zero-token-field=provider]");
   if (provider && provider.value !== draftSettings.zeroToken.provider) provider.value = draftSettings.zeroToken.provider;
-  const providerName = card.querySelector<HTMLElement>(".zero-token-card__runtime-meta span:first-child");
-  if (providerName) providerName.textContent = `Provider：${zeroTokenStatus?.providerName || draftSettings.zeroToken.provider}`;
-  const runtimeMetaStatus = card.querySelector<HTMLElement>(".zero-token-card__runtime-meta span:last-child");
-  if (runtimeMetaStatus) runtimeMetaStatus.textContent = `状态：${zeroTokenRuntimeStatusLabel(runtimeStatus)}`;
+  const modeToggle = card.querySelector<HTMLInputElement>('input[data-zero-token-field="mode"]');
+  if (modeToggle) modeToggle.checked = draftSettings.zeroToken.mode === "webpage-reverse";
   const checkButton = card.querySelector<HTMLButtonElement>("#zero-token-check");
   if (checkButton) {
     checkButton.disabled = zeroTokenStatusLoading;
@@ -3437,6 +4951,80 @@ function updateZeroTokenView(): void {
   updateAgentDiscoveryView();
   updateSaveStateView();
 }
+
+function updateBalanceQuotaView(): void {
+  if (currentPage !== "agents" || !draftSettings) return;
+  const panel = contentControl.querySelector<HTMLElement>("#balance-quota-panel");
+  if (!panel) return;
+  const snapshot = balanceQuotaSnapshot;
+  const scrollTop = settingsSurface?.scrollTop;
+  const providers = panel.querySelector<HTMLElement>("#balance-quota-providers");
+  if (providers) providers.innerHTML = renderBalanceQuotaProviders();
+  if (settingsSurface && scrollTop !== undefined) settingsSurface.scrollTop = scrollTop;
+  const fetchedAt = snapshot?.fetchedAt ? new Date(snapshot.fetchedAt).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "暂无成功查询";
+  const footer = panel.querySelector<HTMLElement>(".balance-quota-panel__footer small");
+  if (footer) footer.textContent = `上次成功：${fetchedAt}`;
+  const button = panel.querySelector<HTMLButtonElement>("#refresh-balance-quota");
+  if (button) {
+    button.disabled = balanceQuotaRefreshing;
+    button.textContent = balanceQuotaRefreshing ? "查询中…" : "刷新用量";
+  }
+  const toggle = panel.querySelector<HTMLInputElement>("input[data-setting=showBalanceQuota]");
+  if (toggle) toggle.checked = draftSettings.showBalanceQuota;
+  // Keep the interval controls aligned with the draft without re-rendering the panel, so an
+  // in-flight refresh or the open/closed state of the section is left alone.
+  const intervalMinutes = draftSettings.balanceQuotaAutoQueryMinutes ?? 0;
+  const intervalInput = panel.querySelector<HTMLInputElement>("input[data-setting=balanceQuotaAutoQueryMinutes]");
+  if (intervalInput && document.activeElement !== intervalInput) intervalInput.value = String(intervalMinutes);
+  const intervalPreset = panel.querySelector<HTMLSelectElement>("select[data-balance-quota-interval-preset]");
+  if (intervalPreset) {
+    intervalPreset.value = BALANCE_QUOTA_INTERVAL_OPTIONS.some((option) => option.minutes === intervalMinutes)
+      ? String(intervalMinutes)
+      : "custom";
+  }
+}
+
+async function refreshBalanceQuota(): Promise<void> {
+  if (balanceQuotaRefreshing) return;
+  balanceQuotaRefreshing = true;
+  updateBalanceQuotaView();
+  try {
+    const providers = await api.balanceQuota.refreshProviders();
+    balanceQuotaProviderSnapshots = providers;
+    balanceQuotaSnapshot = providers[0]?.snapshot ?? emptyBalanceQuotaSnapshot();
+  } catch {
+    const previous = balanceQuotaSnapshot;
+    if (previous?.entries.length && previous.fetchedAt) {
+      balanceQuotaSnapshot = {
+        ...previous,
+        state: "stale",
+        detail: "用量查询失败，显示上次成功结果",
+      };
+      return;
+    }
+    balanceQuotaSnapshot = {
+      state: "error",
+      entries: [],
+      fetchedAt: null,
+      expiresAt: null,
+      detail: "用量查询失败，请稍后重试",
+    };
+  } finally {
+    balanceQuotaRefreshing = false;
+    updateBalanceQuotaView();
+  }
+}
+
+function emptyBalanceQuotaSnapshot(): BalanceQuotaSnapshot {
+  return {
+    state: "idle",
+    entries: [],
+    fetchedAt: null,
+    expiresAt: null,
+    detail: "当前没有已启用的 Bot 用量目标",
+  };
+}
+
 async function checkZeroTokenConnectionFromSettings(): Promise<void> {
   if (!draftSettings || zeroTokenStatusLoading) return;
   zeroTokenStatusLoading = true;
@@ -3476,19 +5064,45 @@ async function controlZeroTokenRuntime(action: "login" | "logout"): Promise<void
   }
 }
 
-function updateZeroTokenSetting(field: string, target: HTMLInputElement | HTMLSelectElement): void {
-  if (!draftSettings || field !== "provider") return;
-  const provider = target.value;
-  if (provider !== "chatgpt-web" && provider !== "claude-web" && provider !== "gemini-web") return;
+async function updateZeroTokenSetting(field: string, target: HTMLInputElement | HTMLSelectElement): Promise<void> {
+  if (!draftSettings) return;
+  const currentModeIsWebpageReverse = draftSettings.zeroToken.mode === "webpage-reverse";
+  if (field === "mode" && target instanceof HTMLInputElement && target.checked && !currentModeIsWebpageReverse) {
+    const confirmed = await showConfirm(
+      "网页逆向风险提示",
+      "此模式会尝试通过网页代理或自动化操作网页。官方对非官方网页代理和自动化访问限制较严格，页面或风控变化可能导致失败、触发验证或账号受限，功能不保证可行。请仅操作你有权使用的账号与内容，并自行承担账号及数据风险。确定开启吗？",
+      { confirmLabel: "我已了解，继续" },
+    );
+    if (!confirmed) {
+      target.checked = currentModeIsWebpageReverse;
+      updateZeroTokenView();
+      return;
+    }
+  }
+  const value = field === "mode" && target instanceof HTMLInputElement
+    ? target.checked ? "webpage-reverse" : "chat-only"
+    : target.value;
+  let patch: Partial<Pick<ZeroTokenSettings, "provider" | "mode">> | null = null;
+  if (field === "provider") {
+    if (value === "chatgpt-web") patch = { provider: "chatgpt-web" };
+    else if (value === "claude-web") patch = { provider: "claude-web" };
+    else if (value === "gemini-web") patch = { provider: "gemini-web" };
+  } else if (field === "mode") {
+    if (value === "chat-only") patch = { mode: "chat-only" };
+    else if (value === "webpage-reverse") patch = { mode: "webpage-reverse" };
+  }
+  if (!patch) return;
   draftSettings = {
     ...draftSettings,
     zeroToken: {
       ...draftSettings.zeroToken,
-      provider,
+      ...patch,
     },
   };
-  zeroTokenStatus = null;
-  zeroTokenMessage = "";
+  if (field === "provider") {
+    zeroTokenStatus = null;
+    zeroTokenMessage = "";
+  }
   dirty = true;
   updateZeroTokenView();
 }
@@ -3522,9 +5136,70 @@ function updateBotTaskNotificationView(): void {
   updateSaveStateView();
 }
 
+async function refreshLaunchAtStartupStatus(): Promise<void> {
+  if (launchAtStartupSaving) return;
+  let status: LaunchAtStartupStatus;
+  try {
+    status = await api.launchAtStartup.getStatus();
+  } catch (error) {
+    console.warn("Unable to read startup status.", error);
+    status = { ok: false, supported: false, enabled: false, detail: "读取开机启动状态失败。" };
+  }
+  if (launchAtStartupSaving) return;
+  launchAtStartupStatus = status;
+  if (draftSettings && status.ok && draftSettings.launchAtStartup !== status.enabled) {
+    draftSettings = { ...draftSettings, launchAtStartup: status.enabled };
+  }
+  if (persistedSettings && status.ok && persistedSettings.launchAtStartup !== status.enabled) {
+    persistedSettings = { ...persistedSettings, launchAtStartup: status.enabled };
+  }
+  updateLaunchAtStartupView();
+}
+
+async function updateLaunchAtStartup(enabled: boolean): Promise<void> {
+  if (launchAtStartupSaving || !launchAtStartupStatus?.supported || !launchAtStartupStatus.ok || !draftSettings) return;
+  launchAtStartupSaving = true;
+  updateLaunchAtStartupView();
+  try {
+    launchAtStartupStatus = await api.launchAtStartup.setEnabled(enabled);
+    if (launchAtStartupStatus.ok) {
+      const actualEnabled = launchAtStartupStatus.enabled;
+      persistedSettings = persistedSettings ? { ...persistedSettings, launchAtStartup: actualEnabled } : persistedSettings;
+      draftSettings = { ...draftSettings, launchAtStartup: actualEnabled };
+    } else {
+      updateLaunchAtStartupView();
+      await showNotice("开机启动设置未生效", launchAtStartupStatus.detail);
+    }
+  } catch (error) {
+    console.error("Unable to change startup setting.", error);
+    launchAtStartupStatus = await api.launchAtStartup.getStatus().catch(() => ({
+      ok: false,
+      supported: false,
+      enabled: false,
+      detail: "设置开机启动失败，且无法读取系统状态。",
+    }));
+    updateLaunchAtStartupView();
+    await showNotice("开机启动设置失败", launchAtStartupStatus.detail);
+  } finally {
+    launchAtStartupSaving = false;
+    updateLaunchAtStartupView();
+    if (!launchAtStartupStatus?.ok) void refreshLaunchAtStartupStatus();
+  }
+}
+
+function updateLaunchAtStartupView(): void {
+  const toggle = contentControl.querySelector<HTMLInputElement>('input[data-perception-setting="launchAtStartup"]');
+  if (!toggle || !draftSettings) return;
+  toggle.checked = launchAtStartupStatus?.enabled ?? draftSettings.launchAtStartup;
+  toggle.disabled = !launchAtStartupStatus?.supported || !launchAtStartupStatus.ok || launchAtStartupSaving;
+  const label = toggle.closest("label");
+  if (label) label.title = launchAtStartupStatus?.detail ?? "正在读取系统启动项状态…";
+}
+
 function updatePetPerceptionView(): void {
-  if ((currentPage !== "perception" && currentPage !== "perception-detail" && currentPage !== "perception-advanced") || !draftSettings) return;
+  if ((currentPage !== "perception" && currentPage !== "perception-detail") || !draftSettings) return;
   const enabled = draftSettings.petPerception.enabled;
+  updateLaunchAtStartupView();
   if (currentPage === "perception") {
     const title = contentControl.querySelector<HTMLElement>("#perception-state-title");
     const dot = contentControl.querySelector<HTMLElement>("#perception-state-dot");
@@ -3539,16 +5214,43 @@ function updatePetPerceptionView(): void {
     const capabilities = contentControl.querySelector<HTMLElement>("#perception-capabilities");
     if (capabilities) capabilities.innerHTML = renderPerceptionCapabilities(draftSettings);
   }
-  const sourceSelect = contentControl.querySelector<HTMLSelectElement>('select[data-perception-setting="sourceScope"]');
-  if (sourceSelect) {
-    sourceSelect.value = perceptionSourceScope(draftSettings);
-  }
+  updatePerceptionControlValues();
   contentControl.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[data-perception-setting], select[data-perception-setting]").forEach((input) => {
     const setting = input.dataset.perceptionSetting;
-    if (setting !== "enabled") input.disabled = !enabled;
+    if (setting !== "enabled" && setting !== "launchAtStartup") input.disabled = !enabled;
   });
   customSelectWrappers().forEach(syncCustomSelect);
   updateSaveStateView();
+}
+
+function updatePerceptionControlValues(): void {
+  if (!draftSettings) return;
+  const sourceScope = perceptionSourceScope(draftSettings);
+  contentControl.querySelectorAll<HTMLSelectElement>('select[data-perception-setting="sourceScope"]').forEach((select) => {
+    if (select.value !== sourceScope) select.value = sourceScope;
+  });
+  const feedbackMode = perceptionFeedbackMode(draftSettings);
+  contentControl.querySelectorAll<HTMLSelectElement>('select[data-perception-setting="feedbackMode"]').forEach((select) => {
+    if (select.value !== feedbackMode) select.value = feedbackMode;
+  });
+  const statusLightMode = draftSettings.petPerception.statusLightMotion ?? "static";
+  const statusLightSelect = contentControl.querySelector<HTMLSelectElement>('select[data-perception-setting="statusLightMotion"]');
+  if (statusLightSelect && statusLightSelect.value !== statusLightMode) statusLightSelect.value = statusLightMode;
+  const digestMode = perceptionDigestMode(draftSettings);
+  const digestSelect = contentControl.querySelector<HTMLSelectElement>('select[data-perception-setting="digestMode"]');
+  if (digestSelect && digestSelect.value !== digestMode) digestSelect.value = digestMode;
+  const taskNoticeMode = draftSettings.petPerception.taskCompletionNotice ? "on" : "off";
+  contentControl.querySelectorAll<HTMLSelectElement>('select[data-perception-setting="taskCompletionNotice"]').forEach((select) => {
+    if (select.value !== taskNoticeMode) select.value = taskNoticeMode;
+  });
+  const superviseBotAgentsToggle = contentControl.querySelector<HTMLInputElement>('input[data-perception-setting="superviseBotAgents"]');
+  if (superviseBotAgentsToggle && superviseBotAgentsToggle.checked !== draftSettings.petPerception.superviseBotAgents) {
+    superviseBotAgentsToggle.checked = draftSettings.petPerception.superviseBotAgents;
+  }
+  const taskNoticeToggle = contentControl.querySelector<HTMLInputElement>('input[data-perception-setting="taskCompletionNotice"]');
+  if (taskNoticeToggle && taskNoticeToggle.checked !== draftSettings.petPerception.taskCompletionNotice) {
+    taskNoticeToggle.checked = draftSettings.petPerception.taskCompletionNotice;
+  }
 }
 
 async function triggerPerception(): Promise<void> {
@@ -3590,40 +5292,27 @@ function updatePetStyleView(): void {
     return;
   }
   if (currentPage === "pet-styles") {
+    const workspace = contentControl.querySelector<HTMLElement>(".settings-page--pet-styles");
+    if (!workspace) return;
+    const viewChanged = workspace.dataset.petStyleWorkspace !== petStyleWorkspaceView;
+    if (viewChanged) {
+      workspace.dataset.petStyleWorkspace = petStyleWorkspaceView;
+      workspace.querySelectorAll<HTMLButtonElement>("[data-pet-style-view]").forEach((button) => {
+        button.setAttribute("aria-pressed", String(button.dataset.petStyleView === petStyleWorkspaceView));
+      });
+    }
     const body = contentControl.querySelector<HTMLElement>("#pet-style-page-body");
-    if (body) body.innerHTML = renderPetStylePageBody(draftSettings);
+    if (body) body.innerHTML = renderPetStylePageBody(draftSettings, viewChanged);
     const feedback = contentControl.querySelector<HTMLElement>("#pet-style-feedback");
     if (feedback) {
-      feedback.hidden = !petStyleMessage;
+      feedback.hidden = petStyleWorkspaceView !== "styles" || !petStyleMessage;
       feedback.textContent = petStyleMessage;
       feedback.className = `pet-style-settings__message is-${petStyleMessageTone}`;
     }
-    const importButton = contentControl.querySelector<HTMLButtonElement>("#import-pet-style");
-    if (importButton) {
-      importButton.disabled = importingPetStyle;
-      importButton.textContent = importingPetStyle ? "导入中…" : "导入风格";
-    }
-    if (customStateFormOpen && !importingPetStyle) {
+    if (!viewChanged && petStyleWorkspaceView === "styles" && customStateFormOpen && !importingPetStyle) {
       window.setTimeout(() => contentControl.querySelector<HTMLInputElement>("#custom-pet-state-name")?.focus(), 0);
     }
   }
-}
-
-function updateWeChatAdvancedView(): void {
-  const toggle = contentControl.querySelector<HTMLButtonElement>("#wechat-advanced-toggle");
-  const panel = contentControl.querySelector<HTMLElement>("#wechat-advanced-panel");
-  if (!toggle || !panel) return;
-
-  toggle.setAttribute("aria-expanded", String(advancedWeChatOpen));
-  const arrow = toggle.querySelector<HTMLElement>(".wechat-advanced-toggle__arrow");
-  if (arrow) arrow.dataset.open = String(advancedWeChatOpen);
-  panel.hidden = !advancedWeChatOpen;
-  panel.setAttribute("aria-hidden", String(!advancedWeChatOpen));
-}
-
-function updateFirstUseGuideView(): void {
-  if (firstUseGuideVisible) return;
-  contentControl.querySelector<HTMLElement>(".wechat-first-use-guide")?.remove();
 }
 
 function updateWeChatImportView(): void {
@@ -3760,34 +5449,34 @@ function updateAboutView(): void {
 
   const updateResultVersion = contentControl.querySelector<HTMLElement>("#about-update-version");
   if (updateResultVersion) {
-    updateResultVersion.textContent = updateResult?.latestVersion
-      ? `当前 v${updateResult.currentVersion} · 最新 v${updateResult.latestVersion}`
-      : `当前 v${aboutVersionLabel()}`;
+    updateResultVersion.textContent = `当前版本 v${updateResult?.currentVersion ?? aboutVersionLabel()}`;
+  }
+  const updateStateLabel = contentControl.querySelector<HTMLElement>("#about-update-state-label");
+  if (updateStateLabel) {
+    updateStateLabel.textContent = aboutUpdateStatusLabel();
   }
   const updateDetail = contentControl.querySelector<HTMLElement>("#about-update-detail");
   if (updateDetail) {
     updateDetail.textContent = updateChecking
       ? "正在检查 GitHub 更新…"
-      : updateMessage || updateResult?.detail || "尚未检查 GitHub 更新";
+      : updateDownloading
+        ? `正在下载并验证更新… ${updateDownloadPercent}%`
+        : updateMessage || updateResult?.detail || "点击“检查更新”获取最新版本状态。";
   }
   const updateStatus = contentControl.querySelector<HTMLElement>("#about-update-status");
   if (updateStatus) {
-    const updateState = updateChecking ? "checking" : updateFeedbackState;
+    const updateState = updateChecking || updateDownloading ? "checking" : updateFeedbackState;
     updateStatus.dataset.updateState = updateState;
     updateStatus.classList.toggle("is-highlight", updateState === "available");
     updateStatus.classList.toggle("is-checking", updateState === "checking");
     updateStatus.classList.toggle("is-current", updateState === "current");
     updateStatus.classList.toggle("is-error", updateState === "error");
-    const existingDownloadButton = updateStatus.querySelector<HTMLButtonElement>("#open-update-download");
-    if (updateResult?.releasePageUrl && !existingDownloadButton) {
-      updateStatus.insertAdjacentHTML("beforeend", `<button id="open-update-download" class="settings-secondary settings-secondary--compact" type="button">打开下载页</button>`);
-    } else if (!updateResult?.releasePageUrl && existingDownloadButton) {
-      existingDownloadButton.remove();
-    }
+    const downloadActions = updateStatus.querySelector<HTMLElement>("#update-download-actions");
+    if (downloadActions) downloadActions.innerHTML = renderUpdateDownloadActions(updateResult);
   }
   const updateButton = contentControl.querySelector<HTMLButtonElement>("#check-updates");
   if (updateButton) {
-    updateButton.disabled = updateChecking;
+    updateButton.disabled = updateChecking || updateDownloading;
     updateButton.textContent = updateChecking ? "检查中…" : "检查更新";
   }
   const notes = contentControl.querySelector<HTMLUListElement>("#about-update-notes");
@@ -3803,20 +5492,21 @@ function updateAboutView(): void {
   }
 }
 
-async function refreshCcSwitchStatus(showLoading = true): Promise<void> {
+async function refreshCcSwitchStatus(): Promise<void> {
   if (ccSwitchStatusLoading || !draftSettings?.ccSwitchSyncEnabled) return;
   ccSwitchStatusLoading = true;
-  if (showLoading) ccSwitchStatusMessage = "正在读取当前 live 配置…";
+  ccSwitchStatusMessage = "";
+  ccSwitchImportResult = null;
   updateAboutView();
   updateAgentDiscoveryView();
   try {
     ccSwitchStatus = await api.ccSwitch.status();
-    ccSwitchStatusMessage = ccSwitchStatus.detail;
+    ccSwitchStatusMessage = "";
     await syncCcSwitchProfiles();
   } catch (error) {
     console.error("Unable to read CC Switch status.", error);
     ccSwitchStatus = null;
-    ccSwitchStatusMessage = "CC Switch 状态读取失败，请检查主进程日志。";
+    ccSwitchStatusMessage = "read-error";
   } finally {
     ccSwitchStatusLoading = false;
     updateAboutView();
@@ -3855,17 +5545,18 @@ function mergeSyncedAgentSettings(nextSettings: PetSettings): void {
 async function syncCcSwitchProfiles(): Promise<void> {
   if (!draftSettings?.ccSwitchSyncEnabled || ccSwitchBindingLoading) return;
   ccSwitchBindingLoading = true;
-  ccSwitchStatusMessage = "正在绑定本机 Agent 的当前 CCS 配置…";
+  ccSwitchStatusMessage = "";
   updateAgentDiscoveryView();
   try {
     const result = await api.ccSwitch.syncProfiles();
+    ccSwitchImportResult = result;
     if (result.ok || result.skippedCount > 0) {
       mergeSyncedAgentSettings(await api.settings.get());
     }
-    ccSwitchStatusMessage = result.detail;
   } catch (error) {
     console.error("Unable to sync CC Switch profiles.", error);
-    ccSwitchStatusMessage = "CC Switch 当前配置绑定失败，请检查主进程日志。";
+    ccSwitchImportResult = null;
+    ccSwitchStatusMessage = "sync-error";
   } finally {
     ccSwitchBindingLoading = false;
     updateAgentCardListView();
@@ -3900,27 +5591,75 @@ async function checkForUpdates(): Promise<void> {
   }
 }
 
-async function openUpdateDownload(): Promise<void> {
-  const releasePageUrl = updateResult?.releasePageUrl;
-  if (!releasePageUrl) return;
+async function downloadUpdate(kind: "nsis" | "portable"): Promise<void> {
+  if (updateDownloading || !updateResult?.assets.some((asset) => asset.kind === kind)) return;
+  updateDownloading = true;
+  updateDownloadPercent = 0;
   updateFeedbackState = "checking";
-  updateMessage = "正在打开 GitHub 下载页…";
+  updateMessage = "正在准备经过签名验证的更新…";
   updateAboutView();
+  const unsubscribe = api.updates.subscribe((progress) => {
+    updateDownloadPercent = progress.percent;
+    updateMessage = progress.state === "verified" ? "安装包已完成完整性校验。" : `正在下载并验证更新… ${progress.percent}%`;
+    updateAboutView();
+  });
   try {
-    const result = await api.updates.openDownload(releasePageUrl);
-    if (result.ok) {
-      updateMessage = "已打开 GitHub 下载页";
-      updateFeedbackState = updateResult?.state === "available" ? "available" : "current";
-    } else {
-      updateMessage = result.detail;
-      updateFeedbackState = "error";
-    }
+    const result = await api.updates.download(kind);
+    updateMessage = result.detail;
+    updateFeedbackState = result.ok ? "available" : "error";
   } catch (error) {
-    console.error("Unable to open update download page.", error);
-    updateMessage = "下载页打开失败，请稍后重试。";
+    console.error("Unable to download verified update.", error);
+    updateMessage = "更新下载失败，请稍后重试。";
     updateFeedbackState = "error";
   } finally {
+    unsubscribe();
+    updateDownloading = false;
     updateAboutView();
+  }
+}
+
+async function cancelUpdateDownload(): Promise<void> {
+  try {
+    await api.updates.cancel();
+  } catch {
+    updateMessage = "取消下载失败。";
+    updateFeedbackState = "error";
+    updateAboutView();
+  }
+}
+
+function renderUpdateDownloadActions(result: UpdateCheckResult | null): string {
+  if (updateDownloading) return `<button id="cancel-update-download" class="settings-secondary settings-secondary--compact" type="button">取消下载</button>`;
+  if (updateFeedbackState === "error") {
+    return `<button id="open-update-release" class="settings-secondary settings-secondary--compact about-card__release-button" type="button">打开 Releases 手动下载</button>`;
+  }
+  if (result?.state === "available") {
+    const hasInstaller = result.assets.some((asset) => asset.kind === "nsis");
+    const hasPortable = result.assets.some((asset) => asset.kind === "portable");
+    if (!hasInstaller && !hasPortable) {
+      return `<button id="open-update-release" class="settings-secondary settings-secondary--compact" type="button">查看 Release 说明</button>`;
+    }
+    const kind = hasInstaller ? "nsis" : "portable";
+    const primary = kind === "nsis"
+      ? `<button id="download-update-nsis" class="about-card__update-primary" type="button">立即更新</button>`
+      : `<button id="download-update-portable" class="about-card__update-primary" type="button">下载便携版</button>`;
+    const portableAlternative = kind === "nsis" && hasPortable
+      ? `<button id="download-update-portable" class="settings-secondary settings-secondary--compact" type="button">下载便携版</button>`
+      : "";
+    return `${primary}${portableAlternative}`;
+  }
+  return "";
+}
+
+async function openGithubProject(): Promise<void> {
+  try {
+    const result = await api.updates.openRelease("https://github.com/501hahaha/PenguinDesktopPet");
+    if (!result.ok) {
+      await showNotice("GitHub 项目页打开失败", result.detail);
+    }
+  } catch (error) {
+    console.error("Unable to open GitHub project page.", error);
+    await showNotice("GitHub 项目页打开失败", "打开 GitHub 项目页失败，请稍后重试。");
   }
 }
 
@@ -3935,6 +5674,7 @@ function renderWeChatStatus(): void {
   const reconnectButton = contentControl.querySelector<HTMLButtonElement>("#wechat-reconnect");
   if (reconnectButton) reconnectButton.disabled = wechatStatus.state === "connecting";
   updateWeChatAccountView();
+  updateBotCenterStatusCard("wechat");
 }
 
 function updateQQStatusView(): void {
@@ -3946,12 +5686,13 @@ function updateQQStatusView(): void {
   const detailElement = contentControl.querySelector<HTMLElement>("#qq-connection-detail");
   if (detailElement) {
     detailElement.dataset.status = qqStatus?.state ?? "disconnected";
-    detailElement.textContent = qqStatus?.detail ?? "扫码添加 QQ Bot";
+    detailElement.textContent = qqStatus ? presentChannelDetail(qqStatus) : "扫码添加 QQ Bot";
   }
   const reconnectButton = contentControl.querySelector<HTMLButtonElement>("#qq-reconnect");
   if (reconnectButton) {
     reconnectButton.disabled = !qqStatus || qqStatus.state === "connecting" || qqStatus.state === "reconnecting";
   }
+  updateBotCenterStatusCard("qq");
 }
 
 function updateQQConfigView(): void {
@@ -3966,7 +5707,7 @@ function updateQQConfigView(): void {
   }
   const message = contentControl.querySelector<HTMLElement>("#qq-config-message");
   if (message) {
-    message.textContent = qqMessage || "未连接";
+    message.textContent = presentBotStatusDetail(qqMessage, botStatusIdentifiers()) || "未连接";
     message.classList.toggle("is-error", Boolean(qqMessage && !qqMessage.includes("成功")));
   }
   updateQQStatusView();
@@ -3981,12 +5722,13 @@ function updateFeishuStatusView(): void {
   const detailElement = contentControl.querySelector<HTMLElement>("#feishu-connection-detail");
   if (detailElement) {
     detailElement.dataset.status = feishuStatus?.state ?? "disconnected";
-    detailElement.textContent = feishuStatus?.detail ?? "扫码创建飞书 Bot";
+    detailElement.textContent = feishuStatus ? presentChannelDetail(feishuStatus) : "扫码创建飞书 Bot";
   }
   const reconnectButton = contentControl.querySelector<HTMLButtonElement>("#feishu-reconnect");
   if (reconnectButton) {
     reconnectButton.disabled = !feishuStatus || feishuStatus.state === "connecting" || feishuStatus.state === "reconnecting";
   }
+  updateBotCenterStatusCard("feishu");
 }
 
 function updateFeishuConfigView(): void {
@@ -4001,7 +5743,7 @@ function updateFeishuConfigView(): void {
   }
   const message = contentControl.querySelector<HTMLElement>("#feishu-config-message");
   if (message) {
-    message.textContent = feishuMessage || "未连接";
+    message.textContent = presentBotStatusDetail(feishuMessage, botStatusIdentifiers()) || "未连接";
     message.classList.toggle("is-error", Boolean(feishuMessage && !feishuMessage.includes("成功")));
   }
   updateFeishuStatusView();
@@ -4065,7 +5807,7 @@ async function refreshWeChatStatus(): Promise<void> {
 async function reconnectWeChat(): Promise<void> {
   try {
     const result = await api.wechat.reconnect();
-    if (!result.ok) await showNotice("重新连接失败", result.detail);
+    if (!result.ok) await showNotice("重新连接失败", presentBotStatusDetail(result.detail, botStatusIdentifiers([wechatStatus.accountId])));
     await refreshWeChatStatus();
   } catch (error) {
     console.error("Unable to reconnect WeChat.", error);
@@ -4109,16 +5851,6 @@ async function reconnectFeishu(): Promise<void> {
   }
 }
 
-function markFirstUseGuideSeen(): void {
-  firstUseGuideVisible = false;
-  localStorage.setItem(FIRST_USE_GUIDE_KEY, "seen");
-  updateFirstUseGuideView();
-}
-
-function showFirstUseHelp(): void {
-  void showNotice("微信 Bot 连接", "这里连接的是微信 Bot，不是个人微信。已有会话可导入，没有会话请扫码添加 Bot。");
-}
-
 async function startWeChatQrLogin(): Promise<void> {
   if (isQrLoginActive()) return;
   if (wechatStatus.connected && !(await showConfirm("切换微信 Bot", "扫码登录会切换当前微信 Bot，会先停止当前连接。继续吗？"))) return;
@@ -4153,12 +5885,11 @@ async function startQQQrLogin(): Promise<void> {
   if (isQQQrLoginActive()) return;
   if (qqStatus?.connected && !(await showConfirm("切换 QQ Bot", "扫码成功后会切换当前 QQ Bot。继续吗？"))) return;
 
-  const displayNameInput = contentControl.querySelector<HTMLInputElement>('input[data-qq-config="displayName"]');
-  const displayName = displayNameInput?.value.trim() ?? qqForm.displayName.trim();
+  qqQrVisibilityGeneration += 1;
   qqQrLoginState = { type: "qr-login", status: "requesting", detail: "正在申请 QQ 登录二维码" };
   updateQQQrLoginView();
   try {
-    const result = await api.qq.startQrLogin(displayName);
+    const result = await api.qq.startQrLogin("");
     if (!result.ok) {
       qqQrLoginState = { type: "qr-login", status: "error", detail: result.detail };
       updateQQQrLoginView();
@@ -4195,12 +5926,11 @@ async function startFeishuQrLogin(): Promise<void> {
   if (isFeishuQrLoginActive()) return;
   if (feishuStatus?.connected && !(await showConfirm("切换飞书 Bot", "扫码成功后会切换当前飞书 Bot。继续吗？"))) return;
 
-  const displayNameInput = contentControl.querySelector<HTMLInputElement>('input[data-feishu-config="displayName"]');
-  const displayName = displayNameInput?.value.trim() ?? feishuForm.displayName.trim();
+  feishuQrVisibilityGeneration += 1;
   feishuQrLoginState = { type: "qr-login", status: "requesting", detail: "正在生成飞书二维码…" };
   updateFeishuQrLoginView();
   try {
-    const result = await api.feishu.startQrLogin(displayName);
+    const result = await api.feishu.startQrLogin("");
     if (!result.ok && feishuQrLoginState !== null && feishuQrLoginState.status !== "cancelled") {
       feishuQrLoginState = { type: "qr-login", status: "error", detail: result.detail };
       updateFeishuQrLoginView();
@@ -4353,7 +6083,7 @@ async function importWeChatSession(): Promise<void> {
         nextRetryAt: null,
       };
       await refreshWeChatStatus();
-      if (!result.ok) await showNotice("会话导入失败", result.detail);
+      if (!result.ok) await showNotice("会话导入失败", presentBotStatusDetail(result.detail, botStatusIdentifiers([wechatStatus.accountId])));
     }
   } catch (error) {
     console.error("Unable to import WeChat session.", error);
@@ -4365,39 +6095,9 @@ async function importWeChatSession(): Promise<void> {
       lastError: "微信会话导入失败",
       nextRetryAt: null,
     };
-    await showNotice("会话导入失败", wechatStatus.detail);
+    await showNotice("会话导入失败", presentBotStatusDetail(wechatStatus.detail, botStatusIdentifiers([wechatStatus.accountId])));
   } finally {
     importingWeChat = false;
-    updateWeChatImportView();
-  }
-}
-
-async function switchWeChatAccount(accountId: string): Promise<void> {
-  if (importingWeChat || loggingOutWeChat || !draftSettings) return;
-  importingWeChat = true;
-  updateWeChatAccountView();
-  try {
-    const result = await api.wechat.switchAccount(accountId);
-    if (!result.ok) {
-      await showNotice("切换会话失败", result.detail);
-      return;
-    }
-    await refreshWeChatStatus();
-    const account = draftSettings.wechatAccounts.find((item) => item.id === accountId);
-    if (account) {
-      draftSettings = {
-        ...draftSettings,
-        activeWeChatAccountId: account.id,
-        wechatTokenFile: account.tokenFile,
-        wechatEnabled: true,
-      };
-    }
-  } catch (error) {
-    console.error("Unable to switch WeChat account.", error);
-    await showNotice("切换会话失败", "切换微信 Bot 会话失败");
-  } finally {
-    importingWeChat = false;
-    updateWeChatAccountView();
     updateWeChatImportView();
   }
 }
@@ -4410,7 +6110,7 @@ async function logoutWeChatSession(): Promise<void> {
   try {
     const result = await api.wechat.logout();
     if (!result.ok) {
-      await showNotice("退出失败", result.detail);
+      await showNotice("退出失败", presentBotStatusDetail(result.detail, botStatusIdentifiers([wechatStatus.accountId])));
       return;
     }
     wechatStatus = {
@@ -4515,9 +6215,7 @@ async function importPetStyleState(styleId: string, state: PetState): Promise<vo
   try {
     const result = await api.petStyles.importState(styleId, state);
     applyPetStyleActionResult(result);
-    // The built-in library has no canonical-state import action. Keep the
-    // selected editor stable for imported styles and custom-state additions.
-    if (result.style && draftSettings?.petStyles.find((style) => style.id === styleId)?.source === "builtin") {
+    if (result.style && isPresetPetStyleSource(draftSettings?.petStyles.find((style) => style.id === styleId)?.source)) {
       petStyleEditorId = styleId;
     } else if (result.style) {
       petStyleEditorId = result.style.id;
@@ -4588,6 +6286,15 @@ function closeCustomPetStateForm(): void {
 async function addCustomPetState(nameValue: string): Promise<void> {
   if (importingPetStyle || !draftSettings) return;
   const styleId = petStyleEditorId;
+  const style = draftSettings.petStyles.find((item) => item.id === styleId);
+  const stateCount = style ? petStyleStateCount(style) : 0;
+  if (!style || stateCount >= MAX_PET_STYLE_STATE_COUNT) {
+    customStateFormOpen = false;
+    petStyleMessage = `这套风格已有 ${stateCount} 个状态，已达到上限 ${MAX_PET_STYLE_STATE_COUNT}。请先删除一个自定义状态再添加。`;
+    petStyleMessageTone = "error";
+    updatePetStyleView();
+    return;
+  }
   const name = nameValue.trim();
   if (!name) {
     petStyleMessage = "请先填写自定义状态名称。";
@@ -4603,7 +6310,7 @@ async function addCustomPetState(nameValue: string): Promise<void> {
   try {
     const result = await api.petStyles.addCustomState(styleId, name);
     applyPetStyleActionResult(result);
-    if (result.style && draftSettings?.petStyles.find((style) => style.id === styleId)?.source === "builtin") {
+    if (result.style && isPresetPetStyleSource(draftSettings?.petStyles.find((style) => style.id === styleId)?.source)) {
       petStyleEditorId = styleId;
     } else if (result.style) {
       petStyleEditorId = result.style.id;
@@ -4643,7 +6350,11 @@ async function removeCustomPetState(styleId: string, stateId: string): Promise<v
 async function removePetStyle(styleId: string): Promise<void> {
   if (!draftSettings || styleId === "default-penguin") return;
   const style = draftSettings.petStyles.find((item) => item.id === styleId);
-  if (!style || !(await showConfirm("删除宠物风格", `确认删除宠物风格“${style.name}”？\n\n对应的本机视频文件也会被删除，默认企鹅不受影响。`, { confirmLabel: "删除", danger: true }))) return;
+  if (!style) return;
+  const detail = style.source === "cloud"
+    ? "将移除本机已下载的风格文件，商城订单和权益会保留。"
+    : "对应的本机视频文件也会被删除，默认企鹅不受影响。";
+  if (!(await showConfirm("删除宠物风格", `确认删除宠物风格“${style.name}”？\n\n${detail}`, { confirmLabel: "删除", danger: true }))) return;
   try {
     const result = await api.petStyles.remove(styleId);
     if (result.settings) {
@@ -4695,8 +6406,8 @@ function updateQQForm(target: HTMLInputElement): void {
 
 async function saveQQConfig(): Promise<void> {
   if (qqSaving) return;
-  if (!qqForm.displayName.trim() || !qqForm.appId.trim()) {
-    qqMessage = "请先填写显示名称和 AppID";
+  if (!qqForm.appId.trim()) {
+    qqMessage = "请先填写 AppID";
     updateQQConfigView();
     return;
   }
@@ -4706,7 +6417,7 @@ async function saveQQConfig(): Promise<void> {
   try {
     const result = await api.qq.configure({
       id: qqForm.id || undefined,
-      displayName: qqForm.displayName.trim(),
+      displayName: qqForm.displayName.trim() || "QQ 机器人",
       appId: qqForm.appId.trim(),
       clientSecret: qqForm.clientSecret.trim() || undefined,
       agentId: draftSettings?.qqAccounts.find((account) => account.id === qqForm.id)?.agentId,
@@ -4783,8 +6494,8 @@ function updateFeishuForm(target: HTMLInputElement): void {
 
 async function saveFeishuConfig(): Promise<void> {
   if (feishuSaving) return;
-  if (!feishuForm.displayName.trim() || !feishuForm.appId.trim()) {
-    feishuMessage = "请先填写显示名称和 AppID";
+  if (!feishuForm.appId.trim()) {
+    feishuMessage = "请先填写 AppID";
     updateFeishuConfigView();
     return;
   }
@@ -4794,7 +6505,7 @@ async function saveFeishuConfig(): Promise<void> {
   try {
     const result = await api.feishu.configure({
       id: feishuForm.id || undefined,
-      displayName: feishuForm.displayName.trim(),
+      displayName: feishuForm.displayName.trim() || "飞书机器人",
       appId: feishuForm.appId.trim(),
       appSecret: feishuForm.appSecret.trim() || undefined,
       agentId: draftSettings?.feishuAccounts.find((account) => account.id === feishuForm.id)?.agentId,
@@ -4900,8 +6611,8 @@ async function reconnectDingTalk(): Promise<void> {
 
 async function saveDingTalkConfig(): Promise<void> {
   if (dingtalkSaving) return;
-  if (!dingtalkForm.displayName.trim() || !dingtalkForm.clientId.trim()) {
-    dingtalkMessage = "请先填写显示名称和 Client ID";
+  if (!dingtalkForm.clientId.trim()) {
+    dingtalkMessage = "请先填写 Client ID / AppKey";
     updateDingTalkConfigView();
     return;
   }
@@ -4911,7 +6622,7 @@ async function saveDingTalkConfig(): Promise<void> {
   try {
     const result = await api.dingtalk.configure({
       id: dingtalkForm.id || undefined,
-      displayName: dingtalkForm.displayName.trim(),
+      displayName: dingtalkForm.displayName.trim() || "钉钉机器人",
       clientId: dingtalkForm.clientId.trim(),
       clientSecret: dingtalkForm.clientSecret.trim() || undefined,
       agentId: draftSettings?.dingtalkAccounts.find((account) => account.id === dingtalkForm.id)?.agentId,
@@ -4979,10 +6690,11 @@ function updateDingTalkStatusView(): void {
   const detailElement = contentControl.querySelector<HTMLElement>("#dingtalk-connection-detail");
   if (detailElement) {
     detailElement.dataset.status = dingtalkStatus?.state ?? "disconnected";
-    detailElement.textContent = dingtalkStatus?.detail ?? "填写凭据后连接钉钉 Stream";
+    detailElement.textContent = dingtalkStatus ? presentChannelDetail(dingtalkStatus) : "填写凭据后连接钉钉 Stream";
   }
   const reconnectButton = contentControl.querySelector<HTMLButtonElement>("#dingtalk-reconnect");
   if (reconnectButton) reconnectButton.disabled = !dingtalkStatus || dingtalkStatus.state === "connecting" || dingtalkStatus.state === "reconnecting";
+  updateBotCenterStatusCard("dingtalk");
 }
 
 function updateDingTalkConfigView(): void {
@@ -4995,7 +6707,7 @@ function updateDingTalkConfigView(): void {
   if (removeButton) removeButton.disabled = dingtalkSaving || !draftSettings?.dingtalkAccounts.length;
   const message = contentControl.querySelector<HTMLElement>("#dingtalk-config-message");
   if (message) {
-    message.textContent = dingtalkMessage || "未连接";
+    message.textContent = presentBotStatusDetail(dingtalkMessage, botStatusIdentifiers()) || "未连接";
     message.classList.toggle("is-error", Boolean(dingtalkMessage && !dingtalkMessage.includes("成功")));
   }
   updateDingTalkStatusView();
@@ -5058,6 +6770,24 @@ async function handleLeaveChoice(choice: "continue" | "discard" | "save"): Promi
   await api.settings.close();
 }
 
+/**
+ * Applies a preset by writing it into the number input the user can also edit directly, so
+ * there is exactly one value and one place it lives. Choosing "自定义" only reveals the input.
+ */
+function applyBalanceQuotaIntervalPreset(select: HTMLSelectElement): void {
+  const input = select.parentElement?.querySelector<HTMLInputElement>("input[data-setting=balanceQuotaAutoQueryMinutes]");
+  if (!input) return;
+  if (select.value !== "custom") {
+    const minutes = Number(select.value);
+    if (!Number.isFinite(minutes) || minutes < 0) return;
+    input.value = String(Math.round(minutes));
+  }
+  input.disabled = false;
+  input.focus();
+  input.select();
+  void handleSettingChange(input);
+}
+
 async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): Promise<void> {
   const key = target.dataset.setting;
   if (!key || !draftSettings) return;
@@ -5106,6 +6836,10 @@ async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement 
   if (key === "petPerception") {
     const rawPerceptionKey = target.dataset.perceptionSetting;
     if (!rawPerceptionKey) return;
+    if (rawPerceptionKey === "launchAtStartup" && target instanceof HTMLInputElement) {
+      void updateLaunchAtStartup(target.checked);
+      return;
+    }
     if (rawPerceptionKey === "sourceScope" && target instanceof HTMLSelectElement) {
       const scope = target.value as PerceptionSourceScope;
       const sourcePatch = perceptionSourceScopePatch(scope);
@@ -5143,6 +6877,18 @@ async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement 
         petPerception: {
           ...draftSettings.petPerception,
           longTaskReplyEnabled: target.value === "on",
+        },
+      });
+      updatePetPerceptionView();
+      schedulePerceptionAutoSave();
+      return;
+    }
+    if (rawPerceptionKey === "taskCompletionNotice" && target instanceof HTMLSelectElement) {
+      const enabled = target.value === "on";
+      updateDraft({
+        petPerception: {
+          ...draftSettings.petPerception,
+          taskCompletionNotice: enabled,
         },
       });
       updatePetPerceptionView();
@@ -5256,11 +7002,13 @@ async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement 
     if (!target.checked) {
       ccSwitchStatus = null;
       ccSwitchStatusMessage = "CC Switch 实时引用已关闭";
+      ccSwitchImportResult = null;
       ccSwitchStatusLoading = false;
     } else {
       void refreshCcSwitchStatus();
     }
     updateAboutView();
+    updateAgentDiscoveryView();
     return;
   }
 
@@ -5287,11 +7035,6 @@ async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement 
     return;
   }
 
-  if (target instanceof HTMLTextAreaElement && key === "wechatAllowedUserIds") {
-    updateDraft({ wechatAllowedUserIds: target.value.split(/\r?\n|,/).map((item) => item.trim()).filter(Boolean) });
-    return;
-  }
-
   if (key === "codexSandboxMode" && (target.value === "read-only" || target.value === "workspace-write" || target.value === "danger-full-access")) {
     if (target.value !== "read-only") {
       const label = target.value === "danger-full-access" ? "完全权限" : "工作区写入";
@@ -5306,6 +7049,22 @@ async function handleSettingChange(target: HTMLInputElement | HTMLSelectElement 
 
   if (key === "agentPermissionPolicy" && (target.value === "chat-only" || target.value === "allow-tools")) {
     updateDraft({ agentPermissionPolicy: target.value });
+    return;
+  }
+
+  if (key === "balanceQuotaAutoQueryMinutes") {
+    // The generic input path stores the raw string; main expects a number here, and a string
+    // would round-trip through save/load as an unusable value.
+    const minutes = Number(target.value);
+    if (!Number.isFinite(minutes) || minutes < 0) return;
+    const rounded = Math.round(minutes);
+    updateDraft({ balanceQuotaAutoQueryMinutes: rounded });
+    // Keep the shortcut select honest after a typed value: it shows the matching preset, or
+    // 自定义. Without this the select would keep claiming a preset that is no longer set.
+    const preset = target.closest(".balance-quota-panel__interval")?.querySelector<HTMLSelectElement>("select[data-balance-quota-interval-preset]");
+    if (preset) {
+      preset.value = BALANCE_QUOTA_INTERVAL_OPTIONS.some((option) => option.minutes === rounded) ? String(rounded) : "custom";
+    }
     return;
   }
 
@@ -5325,7 +7084,11 @@ function resetAgentTestState(): void {
 }
 
 function openAgentDetail(config: AgentConfig): void {
+  agentDetailSequence += 1;
   agentDetailDraft = cloneAgentConfig(config);
+  agentModelOptions = [...(config.modelOptions ?? [])];
+  agentModelLoading = false;
+  agentModelMessage = "";
   const record = diagnosticAgentRecord(agentDetailDraft);
   agentTestRunning = false;
   agentTestMessage = record.command?.detail ?? "";
@@ -5335,6 +7098,135 @@ function openAgentDetail(config: AgentConfig): void {
   agentHealthOk = record.health?.ok ?? false;
   agentHealthPreview = record.health?.responsePreview ?? "";
   currentPage = "agent-detail";
+  render();
+  if (detailManagedCliAdapter(agentDetailDraft)) void refreshAgentDetailModels();
+}
+
+async function refreshAgentDetailModels(): Promise<void> {
+  const config = agentDetailDraft;
+  if (!config || agentModelLoading) return;
+  const requestSequence = ++agentModelRequestSequence;
+  const detailSequence = agentDetailSequence;
+  const agentId = config.id;
+  agentModelLoading = true;
+  agentModelMessage = "正在读取本机模型目录…";
+  updateAgentModelOptionsView();
+  try {
+    const options = await api.agents.models(cloneAgentConfig(config));
+    if (requestSequence !== agentModelRequestSequence || detailSequence !== agentDetailSequence || currentPage !== "agent-detail" || agentDetailDraft?.id !== agentId) return;
+    agentModelOptions = options;
+    agentDetailDraft = { ...agentDetailDraft, modelOptions: options.map((option) => ({ ...option })) };
+    agentModelMessage = options.some((option) => option.source === "cli-help" || option.source === "dsh-default")
+      ? managedModelHint(agentDetailDraft)
+      : "未发现模型目录；仍可手动输入模型 ID。";
+  } catch (error) {
+    console.error("Unable to refresh local Agent model options.", error);
+    if (requestSequence === agentModelRequestSequence && detailSequence === agentDetailSequence && currentPage === "agent-detail" && agentDetailDraft?.id === agentId) {
+      agentModelMessage = "模型列表读取失败；仍可手动输入模型 ID。";
+    }
+  } finally {
+    if (requestSequence === agentModelRequestSequence && detailSequence === agentDetailSequence && currentPage === "agent-detail" && agentDetailDraft?.id === agentId) {
+      agentModelLoading = false;
+      updateAgentModelOptionsView();
+    }
+  }
+}
+
+function updateAgentModelOptionsView(): void {
+  if (currentPage !== "agent-detail" || !agentDetailDraft) return;
+  const select = contentControl.querySelector<HTMLSelectElement>("#agent-model-options");
+  const refresh = contentControl.querySelector<HTMLButtonElement>("#refresh-agent-models");
+  const message = contentControl.querySelector<HTMLElement>("#agent-model-message");
+  if (!select || !refresh || !message) return;
+  const activeElement = document.activeElement;
+  const hadFocus = activeElement === select;
+  const config = agentDetailDraft;
+  const selectedModelId = detailManagedCliAdapter(config)
+    ? config.selectedModelId?.trim() || config.model || ""
+    : config.selectedModelId?.trim() || selectedAgentModel(config)?.modelId || config.model || "";
+  const options = renderAgentDetailModelOptions(config);
+  select.innerHTML = `<option value="">从本机模型目录选择…</option>${options.map((option) => `<option value="${escapeHtml(option.modelId)}">${escapeHtml(option.displayName)} · ${escapeHtml(agentModelSourceLabel(option.source))}</option>`).join("")}`;
+  select.value = options.some((option) => option.modelId === selectedModelId) ? selectedModelId : "";
+  if (hadFocus) select.focus();
+  const disabled = agentUsesDshCustomPatch(config);
+  select.disabled = disabled;
+  refresh.disabled = agentModelLoading || disabled;
+  refresh.textContent = agentModelLoading ? "读取中…" : "刷新列表";
+  message.textContent = disabled
+    ? "检测到自定义 DSH --patch；模型由该 patch 管理，桌宠模型切换已禁用。"
+    : agentModelMessage || managedModelHint(config);
+  const modelInput = contentControl.querySelector<HTMLInputElement>("#agent-model-id");
+  if (modelInput) modelInput.disabled = disabled;
+  if (!config.selectedModelId) contentControl.querySelector<HTMLButtonElement>("#clear-agent-model")?.remove();
+}
+
+function updateAgentDetailModel(value: string): void {
+  if (!agentDetailDraft || agentUsesDshCustomPatch(agentDetailDraft)) return;
+  const modelId = value.trim();
+  const byId = new Map<string, AgentModelOption>();
+  for (const option of [...(agentDetailDraft.modelOptions ?? []), ...agentModelOptions]) byId.set(option.modelId.toLowerCase(), option);
+  if (modelId && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(modelId) && !byId.has(modelId.toLowerCase())) {
+    byId.set(modelId.toLowerCase(), {
+      id: agentModelOptionId(agentDetailDraft.id, modelId),
+      modelId,
+      displayName: modelId,
+      source: "manual",
+      isCurrentCcSwitch: false,
+      selected: true,
+      lastSeenAt: Date.now(),
+    });
+  }
+  const modelOptions = [...byId.values()].map((option) => ({ ...option, selected: Boolean(modelId && option.modelId.toLowerCase() === modelId.toLowerCase()) }));
+  agentModelOptions = modelOptions;
+  agentDetailDraft = { ...agentDetailDraft, model: modelId || null, selectedModelId: modelId || null, modelOptions };
+  dirty = true;
+  updateSaveStateView();
+  const select = contentControl.querySelector<HTMLSelectElement>("#agent-model-options");
+  if (select) select.value = Array.from(select.options).some((option) => option.value === modelId) ? modelId : "";
+  const message = contentControl.querySelector<HTMLElement>("#agent-model-message");
+  if (message) message.textContent = modelId ? `当前 Agent 草稿将使用 ${modelId}。保存后生效。` : managedModelHint(agentDetailDraft);
+}
+
+function updateAgentDetailFlag(key: string, enabled: boolean): void {
+  if (!agentDetailDraft || agentDetailDraft.provider !== "codex") return;
+  if (key !== "codexFiveHourMonitorEnabled" && key !== "codexFiveHourAutoContinue") return;
+  if (key === "codexFiveHourAutoContinue" && enabled && agentDetailDraft.codexFiveHourMonitorEnabled !== true) return;
+  agentDetailDraft = {
+    ...agentDetailDraft,
+    [key]: enabled,
+    ...(key === "codexFiveHourMonitorEnabled" && !enabled ? { codexFiveHourAutoContinue: false } : {}),
+  };
+  dirty = true;
+  updateSaveStateView();
+  if (key === "codexFiveHourMonitorEnabled") {
+    const auto = contentControl.querySelector<HTMLInputElement>('input[data-agent-setting="codexFiveHourAutoContinue"]');
+    if (auto) {
+      auto.disabled = !enabled;
+      if (!enabled) auto.checked = false;
+    }
+  }
+}
+
+async function saveAgentDetail(): Promise<void> {
+  if (!agentDetailDraft || !draftSettings || saving) return;
+  const modelId = agentDetailDraft.selectedModelId?.trim() ?? "";
+  if (modelId && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(modelId)) {
+    await showNotice("模型 ID 无效", "模型 ID 只能包含 1–160 位字母、数字、点、下划线、冒号、斜杠或连字符。");
+    return;
+  }
+  if (modelId && agentUsesDshCustomPatch(agentDetailDraft)) {
+    await showNotice("模型由自定义 patch 管理", "请在自定义 DSH --patch 中选择模型，然后清空桌宠模型选择。");
+    return;
+  }
+  const config = cloneAgentConfig(agentDetailDraft);
+  const agentConfigs = draftSettings.agentConfigs.map((item) => item.id === config.id ? config : item);
+  draftSettings = { ...draftSettings, agentConfigs };
+  dirty = true;
+  if (!await saveAll()) return;
+  agentDetailSequence += 1;
+  agentDetailDraft = null;
+  resetAgentTestState();
+  currentPage = "agents";
   render();
 }
 
@@ -5370,12 +7262,16 @@ function toggleDiscoveredAgentCard(discoveryId: string): void {
 
 async function testAgentDetail(): Promise<void> {
   if (!agentDetailDraft || agentTestRunning || !agentDetailDraft.command.trim()) return;
+  const config = cloneAgentConfig(agentDetailDraft);
+  const agentId = config.id;
+  const detailSequence = agentDetailSequence;
   agentTestRunning = true;
   agentTestMessage = "正在检查命令…";
   agentTestOk = false;
   updateAgentTestView();
   try {
-    const result = await api.agents.test(cloneAgentConfig(agentDetailDraft));
+    const result = await api.agents.test(config);
+    if (detailSequence !== agentDetailSequence || currentPage !== "agent-detail" || agentDetailDraft?.id !== agentId) return;
     agentTestMessage = result.detail;
     agentTestOk = result.ok;
     const previous = diagnosticAgentRecord(agentDetailDraft);
@@ -5383,23 +7279,30 @@ async function testAgentDetail(): Promise<void> {
     updateDiagnosticsView();
   } catch (error) {
     console.error("Unable to test agent command.", error);
+    if (detailSequence !== agentDetailSequence || currentPage !== "agent-detail" || agentDetailDraft?.id !== agentId) return;
     agentTestMessage = "命令检查失败，请检查命令和工作目录。";
     agentTestOk = false;
   } finally {
-    agentTestRunning = false;
-    updateAgentTestView();
+    if (detailSequence === agentDetailSequence && currentPage === "agent-detail" && agentDetailDraft?.id === agentId) {
+      agentTestRunning = false;
+      updateAgentTestView();
+    }
   }
 }
 
 async function healthCheckAgentDetail(): Promise<void> {
   if (!agentDetailDraft || agentHealthRunning || !agentDetailDraft.command.trim()) return;
+  const config = cloneAgentConfig(agentDetailDraft);
+  const agentId = config.id;
+  const detailSequence = agentDetailSequence;
   agentHealthRunning = true;
   agentHealthMessage = "正在发送最小请求…";
   agentHealthOk = false;
   agentHealthPreview = "";
   updateAgentHealthView();
   try {
-    const result = await api.agents.healthCheck(cloneAgentConfig(agentDetailDraft));
+    const result = await api.agents.healthCheck(config);
+    if (detailSequence !== agentDetailSequence || currentPage !== "agent-detail" || agentDetailDraft?.id !== agentId) return;
     agentHealthMessage = result.detail;
     agentHealthOk = result.ok;
     agentHealthPreview = result.responsePreview || "";
@@ -5408,12 +7311,15 @@ async function healthCheckAgentDetail(): Promise<void> {
     updateDiagnosticsView();
   } catch (error) {
     console.error("Unable to run agent health check.", error);
+    if (detailSequence !== agentDetailSequence || currentPage !== "agent-detail" || agentDetailDraft?.id !== agentId) return;
     agentHealthMessage = "真实请求失败，请检查命令、认证和网络。";
     agentHealthOk = false;
     agentHealthPreview = "";
   } finally {
-    agentHealthRunning = false;
-    updateAgentHealthView();
+    if (detailSequence === agentDetailSequence && currentPage === "agent-detail" && agentDetailDraft?.id === agentId) {
+      agentHealthRunning = false;
+      updateAgentHealthView();
+    }
   }
 }
 
@@ -5512,6 +7418,80 @@ async function refreshMemory(successMessage = "记忆列表已更新"): Promise<
   } finally {
     memoryLoading = false;
     if (currentPage === "memory" || currentPage === "memory-all") render(false);
+    void refreshMemoryAutomationStatus();
+  }
+}
+
+function updateMemoryAutomationStatusView(): void {
+  if (!content) return;
+  const region = content.querySelector<HTMLElement>("#memory-automation-status");
+  if (region) region.outerHTML = renderMemoryAutomationStatusCard();
+}
+
+async function refreshMemoryAutomationStatus(): Promise<void> {
+  if (memoryAutomationStatusLoading) return;
+  memoryAutomationStatusLoading = true;
+  try {
+    memoryAutomationStatus = await api.memory.automationStatus();
+  } catch (error) {
+    console.error("Unable to load automatic memory status.", error);
+  } finally {
+    memoryAutomationStatusLoading = false;
+    updateMemoryAutomationStatusView();
+  }
+}
+
+function startMemoryAutomationPolling(): void {
+  if (memoryAutomationPollingTimer !== null) return;
+  void refreshMemoryAutomationStatus();
+  memoryAutomationPollingTimer = window.setInterval(() => {
+    if (currentPage !== "memory" && currentPage !== "memory-all") {
+      if (memoryAutomationPollingTimer !== null) window.clearInterval(memoryAutomationPollingTimer);
+      memoryAutomationPollingTimer = null;
+      return;
+    }
+    void refreshMemoryAutomationStatus();
+  }, 4_000);
+}
+
+function updateMemoryAutomationToggleView(): void {
+  if (!content) return;
+  const title = content.querySelector<HTMLElement>("[data-auto-memory-title]");
+  if (title) title.textContent = autoMemoryEnabled ? "自动记忆已开启" : "自动记忆已关闭";
+  const toggle = content.querySelector<HTMLInputElement>("#memory-auto-toggle");
+  if (toggle) {
+    toggle.checked = autoMemoryEnabled;
+    toggle.disabled = autoMemorySaving;
+  }
+}
+
+async function persistAutoMemorySetting(enabled: boolean): Promise<void> {
+  if (autoMemorySaving) return;
+  const previous = autoMemoryEnabled;
+  autoMemoryEnabled = enabled;
+  autoMemorySaving = true;
+  memoryAutoPreferenceMigrated = true;
+  localStorage.removeItem(PERSONALIZATION_AUTO_MEMORY_KEY);
+  updateMemoryAutomationToggleView();
+  try {
+    const next = await api.settings.update({ autoMemory: enabled });
+    persistedSettings = cloneSettings(next);
+    if (draftSettings) draftSettings = { ...draftSettings, autoMemory: next.autoMemory };
+    autoMemoryEnabled = next.autoMemory;
+    memoryMessage = next.autoMemory ? "自动记忆已开启。" : "自动记忆已关闭。";
+  } catch (error) {
+    console.error("Unable to save automatic memory setting.", error);
+    autoMemoryEnabled = previous;
+    memoryMessage = "自动记忆设置保存失败，已恢复原状态。";
+  } finally {
+    autoMemorySaving = false;
+    updateMemoryAutomationToggleView();
+    const message = content?.querySelector<HTMLElement>("#memory-message");
+    if (message) {
+      message.textContent = memoryMessage;
+      message.hidden = !memoryMessage;
+    }
+    void refreshMemoryAutomationStatus();
   }
 }
 
@@ -5638,8 +7618,116 @@ async function removeAgentCard(id: string): Promise<void> {
   updateAgentDiscoveryView();
 }
 
+// Delegated so the draft survives the region being re-rendered on a busy/status update.
+contentControl.addEventListener("input", (event) => {
+  const target = event.target as HTMLElement | null;
+  if (target instanceof HTMLInputElement && target.id === "agent-model-id") {
+    updateAgentDetailModel(target.value);
+    return;
+  }
+  if (target && target.id === "pet-store-redeem-code" && target instanceof HTMLInputElement) {
+    petStoreRedeemCode = target.value;
+  }
+  if (target instanceof HTMLInputElement && target.dataset.selectRecentOrder) {
+    const id = target.dataset.selectRecentOrder;
+    if (target.checked) petStoreSelectedRecentOrderIds.add(id);
+    else petStoreSelectedRecentOrderIds.delete(id);
+    const remove = contentControl.querySelector<HTMLButtonElement>("#pet-store-remove-recent");
+    if (remove) remove.disabled = petStoreRecentRemovalBusy || !contentControl.querySelector("[data-select-recent-order]:checked");
+  }
+});
+
+contentControl.addEventListener("pointerdown", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>("[data-toggle-bot-identifier]");
+  if (!button) return;
+  const input = button?.closest<HTMLElement>(".bot-identifier-input-row")
+    ?.querySelector<HTMLInputElement>("[data-bot-identifier-input]");
+  if (!input || document.activeElement !== input) {
+    botIdentifierPointerSelections.delete(button);
+    return;
+  }
+  botIdentifierPointerSelections.set(button, {
+    input,
+    key: button.dataset.toggleBotIdentifier ?? "",
+    value: input.value,
+    start: input.selectionStart,
+    end: input.selectionEnd,
+    direction: input.selectionDirection,
+  });
+  event.preventDefault();
+});
+
+contentControl.addEventListener("pointerup", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>("[data-toggle-bot-identifier]");
+  const snapshot = button ? botIdentifierPointerSelections.get(button) : undefined;
+  if (!button || !snapshot) return;
+  window.requestAnimationFrame(() => {
+    if (botIdentifierPointerSelections.get(button) === snapshot) botIdentifierPointerSelections.delete(button);
+  });
+});
+
+contentControl.addEventListener("pointercancel", (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>("[data-toggle-bot-identifier]");
+  if (button) botIdentifierPointerSelections.delete(button);
+});
+
 contentControl.addEventListener("click", (event) => {
   const target = event.target as HTMLElement;
+  const storeBuyButton = target.closest<HTMLButtonElement>("[data-store-buy]");
+  if (storeBuyButton?.dataset.storeBuy) {
+    void createPetStoreOrder(storeBuyButton.dataset.storeBuy);
+    return;
+  }
+  if (target.closest("#pet-store-wechat-login")) {
+    void startPetStoreWechatLogin();
+    return;
+  }
+  if (target.closest("#pet-store-logout")) {
+    void logoutPetStoreAccount();
+    return;
+  }
+  if (target.closest("#pet-store-order-refresh")) {
+    void refreshPetStoreOrder();
+    return;
+  }
+  if (target.closest("#pet-store-remove-recent")) {
+    void removeSelectedRecentOrders();
+    return;
+  }
+  if (target.closest("#pet-store-order-close")) {
+    petStoreOrderDetailsOpen = false;
+    updatePetStoreOrderView();
+    contentControl.querySelector<HTMLElement>("#pet-store-recent-summary")?.focus();
+    return;
+  }
+  if (target.closest("#pet-store-orders-refresh")) {
+    void retryPetStoreData();
+    return;
+  }
+  if (target.closest("#pet-store-payment-refresh")) {
+    if (petStoreCurrentOrder) void restorePetStorePaymentPresentation(petStoreCurrentOrder.orderId);
+    return;
+  }
+  if (target.closest("#pet-store-order-install")) {
+    void downloadAndInstallPetStoreOrder();
+    return;
+  }
+  const storeOrderButton = target.closest<HTMLButtonElement>("[data-store-order]");
+  if (storeOrderButton?.dataset.storeOrder) {
+    void selectPetStoreOrder(storeOrderButton.dataset.storeOrder);
+    return;
+  }
+  if (target.closest("#pet-store-refresh")) {
+    void retryPetStoreData();
+    return;
+  }
+  if (target.closest("#refresh-balance-quota")) {
+    void refreshBalanceQuota();
+    return;
+  }
   const customTrigger = target.closest<HTMLButtonElement>("[data-custom-select-trigger]");
   if (customTrigger) {
     event.preventDefault();
@@ -5788,6 +7876,12 @@ contentControl.addEventListener("click", (event) => {
     return;
   }
 
+  const botIdentifierToggle = target.closest<HTMLButtonElement>("[data-toggle-bot-identifier]");
+  if (botIdentifierToggle) {
+    toggleBotIdentifierVisibility(botIdentifierToggle, event);
+    return;
+  }
+
   if (target.closest("#wechat-qr-login")) {
     void startWeChatQrLogin();
     return;
@@ -5818,37 +7912,6 @@ contentControl.addEventListener("click", (event) => {
     return;
   }
 
-  if (target.closest("#wechat-advanced-toggle")) {
-    advancedWeChatOpen = !advancedWeChatOpen;
-    updateWeChatAdvancedView();
-    return;
-  }
-
-  if (target.closest("#guide-qr-login")) {
-    markFirstUseGuideSeen();
-    currentPage = "wechat";
-    render();
-    void startWeChatQrLogin();
-    return;
-  }
-
-  if (target.closest("#guide-help")) {
-    showFirstUseHelp();
-    return;
-  }
-
-  if (target.closest("#guide-dismiss")) {
-    markFirstUseGuideSeen();
-    return;
-  }
-
-  const accountButton = target.closest<HTMLElement>("[data-wechat-account-id]");
-  if (accountButton) {
-    const accountId = accountButton.dataset.wechatAccountId;
-    if (accountId) void switchWeChatAccount(accountId);
-    return;
-  }
-
   if (target.closest("#wechat-logout")) {
     void logoutWeChatSession();
     return;
@@ -5865,7 +7928,7 @@ contentControl.addEventListener("click", (event) => {
   if (target.closest("#import-ccswitch-agents")) {
     // Refresh detection and bind in one flow so the button always converges to
     // the actual CCS state, including the not-found state.
-    void refreshCcSwitchStatus(false);
+    void refreshCcSwitchStatus();
     return;
   }
 
@@ -5920,7 +7983,33 @@ contentControl.addEventListener("click", (event) => {
     return;
   }
 
+  if (target.closest("#refresh-agent-models")) {
+    void refreshAgentDetailModels();
+    return;
+  }
+
+  if (target.closest("#save-agent-detail")) {
+    void saveAgentDetail();
+    return;
+  }
+
+  if (target.closest("#clear-agent-model")) {
+    if (agentDetailDraft) {
+      const modelOptions = [...(agentDetailDraft.modelOptions ?? []), ...agentModelOptions]
+        .reduce((byId, option) => byId.set(option.modelId.toLowerCase(), { ...option, selected: false }), new Map<string, AgentModelOption>());
+      agentModelOptions = [...modelOptions.values()];
+      agentDetailDraft = { ...agentDetailDraft, model: null, selectedModelId: null, modelOptions: agentModelOptions };
+      dirty = true;
+      updateSaveStateView();
+      updateAgentModelOptionsView();
+      const input = contentControl.querySelector<HTMLInputElement>("#agent-model-id");
+      if (input) input.value = "";
+    }
+    return;
+  }
+
   if (target.closest("#cancel-agent-detail")) {
+    agentDetailSequence += 1;
     agentDetailDraft = null;
     resetAgentTestState();
     currentPage = "agents";
@@ -5931,14 +8020,20 @@ contentControl.addEventListener("click", (event) => {
   if (target.closest("#cancel-agent-add")) {
     currentPage = "agents";
     render();
-    void refreshCcSwitchStatus(false);
+    void refreshCcSwitchStatus();
     return;
   }
 
   if (target.closest("#open-agent-config")) {
     currentPage = "agents";
     render();
-    void refreshCcSwitchStatus(false);
+    void refreshCcSwitchStatus();
+    return;
+  }
+
+  if (target.closest("#open-project-hub")) {
+    currentPage = "project-hub";
+    render();
     return;
   }
 
@@ -5985,6 +8080,26 @@ contentControl.addEventListener("keydown", (event) => {
 contentControl.addEventListener("change", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement)) return;
+  if (target instanceof HTMLSelectElement && target.id === "screen-capture-display") {
+    if (!draftSettings) return;
+    draftSettings = { ...draftSettings, screenCaptureDisplayId: target.value };
+    dirty = true;
+    updateSaveStateView();
+    void refreshScreenCaptureCard();
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.id === "agent-model-options") {
+    if (target.value) {
+      const input = contentControl.querySelector<HTMLInputElement>("#agent-model-id");
+      if (input) input.value = target.value;
+      updateAgentDetailModel(target.value);
+    }
+    return;
+  }
+  if (target instanceof HTMLInputElement && target.dataset.agentSetting) {
+    updateAgentDetailFlag(target.dataset.agentSetting, target.checked);
+    return;
+  }
   const personalizationSetting = target.dataset.personalizationSetting;
   if (personalizationSetting === "replyStyle" && target instanceof HTMLSelectElement) {
     const value = target.value as ReplyStyle;
@@ -5995,35 +8110,13 @@ contentControl.addEventListener("change", (event) => {
     return;
   }
   if (personalizationSetting === "autoMemory" && target instanceof HTMLInputElement && target.type === "checkbox") {
-    autoMemoryEnabled = target.checked;
-    localStorage.setItem(PERSONALIZATION_AUTO_MEMORY_KEY, autoMemoryEnabled ? "on" : "off");
-    const title = contentControl.querySelector<HTMLElement>("[data-auto-memory-title]");
-    if (title) title.textContent = autoMemoryEnabled ? "自动记忆已开启" : "自动记忆已关闭";
-    return;
-  }
-  if (target instanceof HTMLSelectElement && target.dataset.agentModelProvider && agentDetailDraft && draftSettings) {
-    const value = target.value as AgentModelProvider;
-    if (value === "api" || value === "ccs" || value === "deepseek" || value === "zerotoken") {
-      agentDetailDraft = { ...agentDetailDraft, modelProvider: value };
-      draftSettings = {
-        ...draftSettings,
-        agentConfigs: draftSettings.agentConfigs.map((config) => config.id === agentDetailDraft?.id
-          ? { ...config, modelProvider: value }
-          : config),
-        zeroToken: value === "zerotoken" && !draftSettings.zeroToken.enabled
-          ? { ...draftSettings.zeroToken, enabled: true }
-          : draftSettings.zeroToken,
-      };
-      dirty = true;
-      updateSaveStateView();
-      if (value === "zerotoken" && draftSettings.zeroToken.enabled) void checkZeroTokenConnectionFromSettings();
-    }
+    void persistAutoMemorySetting(target.checked);
     return;
   }
   const zeroTokenField = target instanceof HTMLInputElement || target instanceof HTMLSelectElement ? target.dataset.zeroTokenField : undefined;
   if (zeroTokenField) {
     if (!(target instanceof HTMLInputElement) && !(target instanceof HTMLSelectElement)) return;
-    updateZeroTokenSetting(zeroTokenField, target);
+    void updateZeroTokenSetting(zeroTokenField, target);
     return;
   }
   if (target instanceof HTMLInputElement && target.dataset.qqConfig) {
@@ -6036,6 +8129,10 @@ contentControl.addEventListener("change", (event) => {
   }
   if (target instanceof HTMLInputElement && target.dataset.dingtalkConfig) {
     updateDingTalkForm(target);
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.dataset.balanceQuotaIntervalPreset !== undefined) {
+    applyBalanceQuotaIntervalPreset(target);
     return;
   }
   void handleSettingChange(target);
@@ -6099,9 +8196,14 @@ document.addEventListener("keydown", (event) => {
 
 settingsSurface.addEventListener("scroll", () => closeAllCustomSelects());
 window.addEventListener("resize", () => closeAllCustomSelects());
+window.addEventListener("focus", () => {
+  if (currentPage === "perception") void refreshLaunchAtStartupStatus();
+});
 
 backButtonControl.addEventListener("click", () => {
+  if (currentPage === "project-hub" && projectHubView?.returnToPortfolio()) return;
   if (currentPage === "agent-detail" || currentPage === "agent-add") {
+    agentDetailSequence += 1;
     agentDetailDraft = null;
     resetAgentTestState();
     currentPage = "agents";
@@ -6112,8 +8214,6 @@ backButtonControl.addEventListener("click", () => {
   } else if (currentPage === "personalization") {
     currentPage = "home";
   } else if (currentPage === "perception-detail") {
-    currentPage = "perception";
-  } else if (currentPage === "perception-advanced") {
     currentPage = "perception";
   } else if (currentPage === "perception") {
     currentPage = "home";
@@ -6201,7 +8301,25 @@ contentControl.addEventListener("click", (event) => {
     void importPetStyle();
     return;
   }
+  if (target.closest("#pet-store-install")) {
+    void installPetStoreBundle();
+    return;
+  }
+  if (target.closest("#pet-store-redeem")) {
+    void redeemPetStoreCode();
+    return;
+  }
+  const petStyleViewButton = target.closest<HTMLButtonElement>("[data-pet-style-view]");
+  if (petStyleViewButton && (petStyleViewButton.dataset.petStyleView === "styles" || petStyleViewButton.dataset.petStyleView === "store")) {
+    if (petStyleViewButton.dataset.petStyleView === petStyleWorkspaceView) return;
+    petStyleWorkspaceView = petStyleViewButton.dataset.petStyleView;
+    updatePetStyleView();
+    if (petStyleWorkspaceView === "store") void retryPetStoreData();
+    petStyleViewButton.focus({ preventScroll: true });
+    return;
+  }
   if (target.closest("#open-pet-style-settings")) {
+    petStyleWorkspaceView = "styles";
     petStyleEditorId = draftSettings?.activePetStyleId ?? "default-penguin";
     currentPage = "pet-styles";
     petStyleMessage = "";
@@ -6289,20 +8407,12 @@ contentControl.addEventListener("click", (event) => {
   }
   const perceptionAction = target.closest<HTMLElement>("[data-perception-action]")?.dataset.perceptionAction;
   if (perceptionAction) {
-    if (perceptionAction === "advanced") {
-      currentPage = "perception-advanced";
-    } else if (perceptionAction === "companion" || perceptionAction === "interaction" || perceptionAction === "task-feedback" || perceptionAction === "position" || perceptionAction === "movement" || perceptionAction === "status-light") {
+    if (perceptionAction === "companion") {
       perceptionDetail = perceptionAction;
       currentPage = "perception-detail";
     } else {
       return;
     }
-    render();
-    void refreshPetPerception();
-    return;
-  }
-  if (target.closest("#open-perception-advanced")) {
-    currentPage = "perception-advanced";
     render();
     void refreshPetPerception();
     return;
@@ -6317,6 +8427,7 @@ contentControl.addEventListener("click", (event) => {
     memoryMessage = "";
     render();
     void refreshMemory();
+    startMemoryAutomationPolling();
     return;
   }
   if (target.closest("#trigger-perception")) {
@@ -6328,6 +8439,7 @@ contentControl.addEventListener("click", (event) => {
     memoryMessage = "";
     render();
     void refreshMemory();
+    startMemoryAutomationPolling();
     return;
   }
   if (target.closest("#open-all-memory")) {
@@ -6335,6 +8447,7 @@ contentControl.addEventListener("click", (event) => {
     memoryMessage = "";
     render();
     void refreshMemory();
+    startMemoryAutomationPolling();
     return;
   }
   const memoryApproveButton = target.closest<HTMLElement>("[data-memory-approve]");
@@ -6381,8 +8494,34 @@ contentControl.addEventListener("click", (event) => {
     void checkForUpdates();
     return;
   }
-  if (target.closest("#open-update-download")) {
-    void openUpdateDownload();
+  if (target.closest("#open-github-project")) {
+    void openGithubProject();
+    return;
+  }
+  if (target.closest("#open-update-notes")) {
+    const url = updateFeedbackState === "error" || !updateResult?.releasePageUrl
+      ? "https://github.com/501hahaha/PenguinDesktopPet/releases"
+      : updateResult.releasePageUrl;
+    void api.updates.openRelease(url);
+    return;
+  }
+  if (target.closest("#download-update-nsis")) {
+    void downloadUpdate("nsis");
+    return;
+  }
+  if (target.closest("#download-update-portable")) {
+    void downloadUpdate("portable");
+    return;
+  }
+  if (target.closest("#cancel-update-download")) {
+    void cancelUpdateDownload();
+    return;
+  }
+  if (target.closest("#open-update-release")) {
+    const url = updateFeedbackState === "error"
+      ? "https://github.com/501hahaha/PenguinDesktopPet/releases"
+      : updateResult?.releasePageUrl ?? "https://github.com/501hahaha/PenguinDesktopPet/releases";
+    void api.updates.openRelease(url);
     return;
   }
   if (target.closest("#refresh-data-summary")) {
@@ -6428,8 +8567,23 @@ const unsubscribeMemory = api.memory.subscribe(() => {
   }
 });
 
+const unsubscribeBalanceQuota = api.balanceQuota.subscribe((snapshot) => {
+  balanceQuotaSnapshot = snapshot;
+  updateBalanceQuotaView();
+});
+const unsubscribeBalanceQuotaProviders = api.balanceQuota.subscribeProviders((snapshots) => {
+  balanceQuotaProviderSnapshots = snapshots;
+  balanceQuotaSnapshot = snapshots[0]?.snapshot ?? emptyBalanceQuotaSnapshot();
+  updateBalanceQuotaView();
+});
+const unsubscribeScreenCapture = api.screenCapture.onStatusChanged(() => {
+  if (currentPage === "agent-detail") void refreshScreenCaptureCard();
+});
+
 const unsubscribeSettings = api.settings.subscribe((settings) => {
   const next = cloneSettings(settings);
+  const persistedBefore = persistedSettings;
+  syncAutoMemorySetting(next);
   void syncMascotAsset(next);
   // A broadcast caused by our own save echoes identical settings. Rebuilding
   // the whole page for that echo resets scroll/focus and replays the page and
@@ -6438,6 +8592,27 @@ const unsubscribeSettings = api.settings.subscribe((settings) => {
   const displayed = dirty ? draftSettings : persistedSettings;
   if (displayed && JSON.stringify(next) === JSON.stringify(displayed)) {
     persistedSettings = next;
+    return;
+  }
+
+  const startupPreferenceOnlyChanged = persistedBefore
+    && next.launchAtStartup !== persistedBefore.launchAtStartup
+    && JSON.stringify({ ...next, launchAtStartup: persistedBefore.launchAtStartup }) === JSON.stringify(persistedBefore);
+  if (startupPreferenceOnlyChanged) {
+    persistedSettings = next;
+    if (draftSettings) draftSettings = { ...draftSettings, launchAtStartup: next.launchAtStartup };
+    void refreshLaunchAtStartupStatus();
+    return;
+  }
+
+  const memoryPreferenceOnlyChanged = persistedBefore
+    && next.autoMemory !== persistedBefore.autoMemory
+    && JSON.stringify({ ...next, autoMemory: persistedBefore.autoMemory }) === JSON.stringify(persistedBefore);
+  if (memoryPreferenceOnlyChanged) {
+    persistedSettings = next;
+    if (draftSettings) draftSettings = { ...draftSettings, autoMemory: next.autoMemory };
+    updateMemoryAutomationToggleView();
+    void refreshMemoryAutomationStatus();
     return;
   }
 
@@ -6552,14 +8727,6 @@ const unsubscribeWeChat = api.wechat.subscribe((event) => {
   }
   if (event.type === "connection") {
     wechatStatus = event;
-    if (event.state === "connected") {
-      firstUseGuideVisible = false;
-      localStorage.setItem(FIRST_USE_GUIDE_KEY, "seen");
-      if (currentPage === "home") {
-        render();
-        return;
-      }
-    }
     renderWeChatStatus();
   }
 });
@@ -6589,6 +8756,7 @@ const unsubscribeFeishuQrLogin = api.feishu.subscribeQrLogin((event) => {
 });
 
 window.addEventListener("beforeunload", () => {
+  projectHubView?.leave();
   if (agentDiscoveryTimer !== null) window.clearTimeout(agentDiscoveryTimer);
   unsubscribeSettings();
   unsubscribeSettingsCloseRequest();
@@ -6609,5 +8777,5 @@ void api.version().then((version) => {
   diagnosticAppVersion = version;
   updateDiagnosticsView();
   const versionElement = app.querySelector<HTMLElement>("#settings-version");
-  if (versionElement) versionElement.textContent = `小企鹅桌宠 · v${version}`;
+  if (versionElement) versionElement.textContent = `Petomoko · v${version}`;
 });

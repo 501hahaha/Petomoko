@@ -9,9 +9,11 @@ import type {
   AgentEndpointCapability,
   AgentEndpointSurface,
   AgentTaskIdentity,
+  AgentTaskNotificationTargetRef,
   DelegationTask,
   OrchestrationActivity,
 } from "./orchestrationTypes";
+import type { BotTaskOrigin } from "../channels/types";
 import { agentTaskIdentityKey, normalizeSafeText } from "./orchestrationTypes";
 import { EXTERNAL_TASK_ABNORMAL_END_WORDING } from "../pet/perceptionTypes";
 import type { AgentExternalEvent } from "../pet/perceptionTypes";
@@ -58,6 +60,9 @@ export interface AgentDelegationRuntime {
     conversationId: string,
   ) => Promise<string>;
   emitEvent: (event: AgentExternalEvent) => void;
+  /** Bind a channel-originated task before dispatch so synchronous external
+   * completion events still have an exact notification scope. */
+  bindTaskNotificationTarget?: (task: DelegationTask, target: AgentTaskNotificationTargetRef) => void;
   onCompletion: (completion: AgentDelegationCompletion) => Promise<void> | void;
 }
 
@@ -114,6 +119,25 @@ function eventMatchesTask(event: AgentExternalEvent, task: DelegationTask): bool
   return event.taskId === task.taskId || event.requestId === task.requestId;
 }
 
+function isTerminalExternalEvent(event: AgentExternalEvent): boolean {
+  return event.lifecycle === "completed"
+    || event.lifecycle === "failed"
+    || event.lifecycle === "cancelled"
+    || event.lifecycle === "canceled"
+    || event.lifecycle === "stopped"
+    || event.lifecycle === "aborted"
+    || event.lifecycle === "timeout"
+    || event.lifecycle === "terminated";
+}
+
+function isCancelledExternalEvent(event: AgentExternalEvent): boolean {
+  return event.lifecycle === "cancelled"
+    || event.lifecycle === "canceled"
+    || event.lifecycle === "stopped"
+    || event.lifecycle === "aborted"
+    || event.lifecycle === "terminated";
+}
+
 function parseIntent(text: string): DelegationIntent | null {
   const normalized = text.trim();
   if (!normalized) return null;
@@ -124,10 +148,38 @@ function parseIntent(text: string): DelegationIntent | null {
   const simple = normalized.match(/^(?:\/delegate|\/委派|\/委托|委派给|委托给|派给)\s+([^\s:：,，]+)\s*(?::|：|,|，)?\s*([\s\S]+)$/i);
   if (simple) return { targetQuery: simple[1].trim(), instruction: simple[2].trim() };
 
+  // Natural-language dispatch is intentionally narrow: only an explicit
+  // “给/让 <target> 下达(一个)任务” shape becomes a delegation. This keeps
+  // ordinary status questions out of the dispatch path while making the
+  // command users naturally send from QQ routable.
+  const natural = normalized.match(/^(?:请|帮我)?\s*(?:给|让)\s*(.+?)\s*(?:工作区)?\s*(?:下达|派发|委派)(?:一个)?任务\s*(?::|：|,|，)?\s*([\s\S]+)$/iu);
+  if (natural) {
+    const targetQuery = natural[1].trim().replace(/工作区$/iu, "").trim();
+    const instruction = natural[2].trim();
+    if (targetQuery && instruction) return { targetQuery, instruction };
+  }
+
+
+  // An explicit recipient plus a send/delegate verb outranks status-like
+  // words in the body. Anchoring keeps quoted syntax inert.
+  const explicitRecipient = normalized.match(/^(?:请\s*)?(?:给|让)\s*(.+?)\s*(?:发送|发消息|下达|派发|委派)\s*[:：]\s*([\s\S]+)$/iu);
+  if (explicitRecipient) {
+    const targetQuery = explicitRecipient[1].trim().replace(/[“”"'`]/g, "").trim();
+    const instruction = explicitRecipient[2].trim();
+    if (targetQuery && instruction) return { targetQuery, instruction };
+  }
+
   const mention = normalized.match(/^@([^\s:：,，]+)\s*(?::|：|,|，)?\s*([\s\S]+)$/i);
   if (mention) return { targetQuery: mention[1].trim(), instruction: mention[2].trim() };
   return null;
 }
+
+/** True only for a fully parsed, explicit recipient and non-empty instruction. */
+export function hasExplicitAgentDelegationIntent(text: string): boolean {
+  const intent = parseIntent(text);
+  return Boolean(intent?.targetQuery && intent.instruction);
+}
+
 
 interface FollowUpIntent {
   explicit: boolean;
@@ -186,6 +238,9 @@ function surfaceLabel(endpoint: Pick<AgentEndpoint, "agentId" | "surface">): str
 function endpointMatches(endpoint: AgentEndpoint, query: string): number {
   const normalizedQuery = query.trim().toLocaleLowerCase();
   if (!normalizedQuery) return 0;
+  if (/^(?:gpt|chatgpt)?\s*桌面(?:版)?(?:工作区)?$/iu.test(normalizedQuery)
+    && endpoint.agentId === "codex"
+    && endpoint.surface === "desktop") return 95;
   const fields = [endpoint.endpointId, endpoint.agentId, endpoint.displayName, endpoint.hostId, endpoint.workspaceId, endpoint.workspaceLabel]
     .filter((value): value is string => Boolean(value))
     .map((value) => value.toLocaleLowerCase());
@@ -377,6 +432,8 @@ export class AgentDelegationService {
     preview: AgentDelegationPreview,
     parentConversationId: string,
     onCompletion?: (completion: AgentDelegationCompletion) => Promise<void> | void,
+    notificationTarget?: AgentTaskNotificationTargetRef,
+    botOrigin?: BotTaskOrigin,
   ): { ok: boolean; detail: string; task?: DelegationTask } {
     if (!preview.endpoint) return { ok: false, detail: preview.detail ?? "委派目标不明确" };
     const endpoint = preview.endpoint;
@@ -385,6 +442,7 @@ export class AgentDelegationService {
       requestId: `request:${randomUUID()}`,
       parentConversationId,
       controllerAgentId: this.runtime.getSettings().activeAgentId,
+      botOrigin,
       targetEndpointId: endpoint.endpointId,
       agentId: endpoint.agentId,
       surface: endpoint.surface,
@@ -397,6 +455,8 @@ export class AgentDelegationService {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+
+    if (notificationTarget) this.runtime.bindTaskNotificationTarget?.(task, notificationTarget);
 
     const config = preview.config;
     if (config) {
@@ -443,9 +503,9 @@ export class AgentDelegationService {
     active.task.updatedAt = event.occurredAt ?? receivedAt;
     if (event.sessionId) active.task.sessionId = event.sessionId;
     active.task.latestSafeDetail = normalizeSafeText(event.detail, 160) || active.task.latestSafeDetail;
-    if (event.lifecycle === "completed" || event.lifecycle === "failed" || event.lifecycle === "cancelled" || event.lifecycle === "stopped") {
+    if (isTerminalExternalEvent(event)) {
       active.completed = true;
-      active.task.status = event.lifecycle === "completed" ? "completed" : event.lifecycle === "cancelled" ? "cancelled" : "failed";
+      active.task.status = event.lifecycle === "completed" ? "completed" : isCancelledExternalEvent(event) ? "cancelled" : "failed";
       active.task.completedAt = receivedAt;
       active.task.updatedAt = receivedAt;
       // 外部宿主终态事件：event.detail 是宿主自述文本，不是可信完成事实，
@@ -510,7 +570,9 @@ export class AgentDelegationService {
       sessionId: task.sessionId ?? task.requestId,
       taskId: task.taskId,
       requestId: task.requestId,
+      isSubagent: false,
       agentId: task.agentId,
+      botOrigin: task.botOrigin,
       displayName: task.workspaceLabel ? `${agentDisplayName(task.agentId, task.surface)} · ${task.workspaceLabel}` : agentDisplayName(task.agentId, task.surface),
       activity,
       detail: normalizeSafeText(detail, 160),

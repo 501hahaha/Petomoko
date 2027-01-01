@@ -1,12 +1,14 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { ProjectHubApi } from "./projectIntelligence/hubTypes";
+import type { ProjectIntelligenceAnalysisStatus, ProjectIntelligenceEvidence, ProjectIntelligenceFeature, ProjectIntelligenceHistory, ProjectIntelligenceModule, ProjectIntelligenceOverview, ProjectIntelligenceWork } from "./projectIntelligence/runtime";
 import type { WeChatEvent, WeChatStatus } from "./wechat/events";
-import type { CcSwitchImportResult, CcSwitchStatus, UpdateCheckResult } from "./systemTypes";
+import type { CcSwitchImportResult, CcSwitchStatus, LaunchAtStartupStatus, UpdateCheckResult, UpdateDownloadProgress, UpdateDownloadResult } from "./systemTypes";
 import type { BotChannelEvent, ChannelStatus } from "./channels/types";
 import type { QQQrLoginEvent } from "./channels/qqQrLogin";
 import type { FeishuQrLoginEvent } from "./channels/feishuQrLogin";
 import type { AgentConfig, AgentControllerStatus, AgentHealthCheckResult, AgentModelOption, AgentTestResult, LocalAgentInfo } from "../agents/types";
 import type { AgentEndpointSnapshot } from "./agents/AgentEndpointRegistry";
-import type { LocalDataActionResult, LocalDataSummary, PetSettings, PetSettingsUpdate, PetStyle, PetStyleActionResult, PetStyleAssetUrls } from "../settings/types";
+import type { Character3DActionResult, Character3DResolveResult, Character3DRuntimeStatusReport, Character3DSettings, Character3DStatusSnapshot, LocalDataActionResult, LocalDataSummary, MemoryAutomationStatus, PetSettings, PetSettingsUpdate, PetStyle, PetStyleActionResult, PetStyleAssetUrls, PetStoreAuthActionResult, PetStoreCatalogSnapshot, PetStoreClientSnapshot, PetStoreEntitlementsSnapshot, PetStoreActionResult, PetStoreInstallActionResult, PetStoreOrderActionResult, PetStoreOrderQueryResult, PetStoreOrdersSnapshot, PetStorePaymentPresentationResult, PetStorePurchaseInstallResult, PetStoreWechatLoginStartResult, PetStoreWechatLoginStatusResult } from "../settings/types";
 import type { AgentTaskSnapshot, PetPerceptionEvent, PetPerceptionRun, PetPerceptionSnapshot } from "./pet/perceptionTypes";
 import type { MemoryEntry, MemoryEntryStatus } from "./agents/orchestrationTypes";
 import type { MemorySummary } from "./memory/MemoryStore";
@@ -17,6 +19,8 @@ import type { AgentEvent } from "./events/EventTypes";
 import type { WebModelProvider, WebModelModel } from "./agents/WebModelRuntimeTypes";
 import type { ZeroTokenProviderStatus } from "./agents/ZeroTokenProvider";
 import type { RuntimeLogEntry, RuntimeProvider } from "./runtime/types";
+import type { BalanceQuotaProviderSnapshot, BalanceQuotaSnapshot } from "./balanceQuota";
+import type { DesktopCommandApproval, DesktopCommandCancel, DesktopCommandFeedback, DesktopCommandRequest, DesktopCommandResult } from "./pet/petAgentDesktopCommandTypes";
 
 interface WindowShapeRect {
   x: number;
@@ -32,6 +36,35 @@ interface WindowShapeRect {
  * 发送必须显式调用 sendReply，绝不向 renderer 暴露 Node / 网络 / token。
  */
 contextBridge.exposeInMainWorld("penguinPet", {
+  projectHub: {
+    listImportSources: () => ipcRenderer.invoke("project-hub:list-import-sources"),
+    listImportCandidates: (sourceId: string) => ipcRenderer.invoke("project-hub:list-import-candidates", { sourceId }),
+    addDiscoveredProject: (input: { sourceId: string; candidateId: string }) => ipcRenderer.invoke("project-hub:add-discovered-project", input),
+    listProjects: () => ipcRenderer.invoke("project-hub:list-projects"),
+    addProject: () => ipcRenderer.invoke("project-hub:add-project"),
+    getState: (projectId) => ipcRenderer.invoke("project-hub:get-state", projectId),
+    refresh: (projectId) => ipcRenderer.invoke("project-hub:refresh", projectId),
+    refreshAnalysis: (projectId) => ipcRenderer.invoke("project-hub:refresh-analysis", projectId),
+    setAutomatic: (projectId, enabled) => ipcRenderer.invoke("project-hub:set-automatic", { projectId, enabled }),
+    activateBaseline: (input) => ipcRenderer.invoke("project-hub:activate-baseline", input),
+    reviewSuggestion: (input) => ipcRenderer.invoke("project-hub:review-suggestion", input),
+    acceptAllSuggestions: (input) => ipcRenderer.invoke("project-hub:accept-all-suggestions", input),
+    pickVerificationEvidence: (projectId) => ipcRenderer.invoke("project-hub:pick-verification-evidence", projectId),
+    recordVerification: (input) => ipcRenderer.invoke("project-hub:record-verification", input),
+    analyzeSuggestion: (projectId, suggestionId) => ipcRenderer.invoke("project-hub:analyze-suggestion", { projectId, suggestionId }),
+    compareVersions: (input) => ipcRenderer.invoke("project-hub:compare-versions", input),
+    rollback: (input) => ipcRenderer.invoke("project-hub:rollback", input),
+    removeProject: (input) => ipcRenderer.invoke("project-hub:remove-project", input),
+  } satisfies ProjectHubApi,
+  projectIntelligence: {
+    getProjectOverview: () => ipcRenderer.invoke("project-intelligence:get-project-overview") as Promise<ProjectIntelligenceOverview>,
+    getProjectModules: () => ipcRenderer.invoke("project-intelligence:get-project-modules") as Promise<ProjectIntelligenceModule[]>,
+    getFeatureStatus: () => ipcRenderer.invoke("project-intelligence:get-feature-status") as Promise<ProjectIntelligenceFeature[]>,
+    getRemainingWork: () => ipcRenderer.invoke("project-intelligence:get-remaining-work") as Promise<ProjectIntelligenceWork[]>,
+    getProgressHistory: () => ipcRenderer.invoke("project-intelligence:get-progress-history") as Promise<ProjectIntelligenceHistory>,
+    getEvidence: (featureId?: string) => ipcRenderer.invoke("project-intelligence:get-evidence", featureId) as Promise<ProjectIntelligenceEvidence[]>,
+    getAnalysisStatus: () => ipcRenderer.invoke("project-intelligence:get-analysis-status") as Promise<ProjectIntelligenceAnalysisStatus>,
+  },
   hide: () => ipcRenderer.invoke("pet:hide"),
   close: () => ipcRenderer.invoke("pet:close"),
   beginWindowDrag: () => ipcRenderer.send("pet:drag-start"),
@@ -46,9 +79,14 @@ contextBridge.exposeInMainWorld("penguinPet", {
     return () => ipcRenderer.removeListener("pet:window-edge", handler);
   },
   setWindowShape: (rects: WindowShapeRect[]) => ipcRenderer.send("pet:set-shape", rects),
-  setTaskTrayExpanded: (expanded: boolean) => ipcRenderer.send("pet:task-tray-expanded", expanded),
+  setTaskTrayExpanded: (expanded: boolean) => ipcRenderer.invoke("pet:task-tray-expanded", expanded).then((result: unknown) => result === true),
   showContextMenu: () => ipcRenderer.send("pet:context-menu"),
   setMousePassthrough: (ignore: boolean) => ipcRenderer.send("pet:mouse-passthrough", ignore),
+  onPetPointerPosition: (listener: (point: { x: number; y: number } | null) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, point: { x: number; y: number } | null) => listener(point);
+    ipcRenderer.on("pet:pointer-position", handler);
+    return () => ipcRenderer.removeListener("pet:pointer-position", handler);
+  },
   version: () => ipcRenderer.invoke("pet:version") as Promise<string>,
   agents: {
     discover: () => ipcRenderer.invoke("agents:discover") as Promise<LocalAgentInfo[]>,
@@ -58,6 +96,21 @@ contextBridge.exposeInMainWorld("penguinPet", {
   },
   controller: {
     status: () => ipcRenderer.invoke("controller:status") as Promise<AgentControllerStatus>,
+  },
+  desktopCommand: {
+    submit: (request: DesktopCommandRequest) => ipcRenderer.invoke("desktop-command:submit", request) as Promise<DesktopCommandResult>,
+    approve: (approval: DesktopCommandApproval) => ipcRenderer.invoke("desktop-command:approve", approval) as Promise<DesktopCommandResult>,
+    cancel: (request: DesktopCommandCancel) => ipcRenderer.invoke("desktop-command:cancel", request) as Promise<DesktopCommandResult>,
+    subscribe: (listener: (feedback: DesktopCommandFeedback) => void) => {
+      const subscriptionId = `desktop-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const handler = (_event: Electron.IpcRendererEvent, feedback: DesktopCommandFeedback) => listener(feedback);
+      ipcRenderer.on("desktop-command:feedback", handler);
+      ipcRenderer.send("desktop-command:subscribe", subscriptionId);
+      return () => {
+        ipcRenderer.removeListener("desktop-command:feedback", handler);
+        ipcRenderer.send("desktop-command:unsubscribe", subscriptionId);
+      };
+    },
   },
   petPerception: {
     getStatus: () => ipcRenderer.invoke("pet-perception:status") as Promise<PetPerceptionSnapshot | null>,
@@ -131,7 +184,14 @@ contextBridge.exposeInMainWorld("penguinPet", {
   },
   updates: {
     check: () => ipcRenderer.invoke("updates:check") as Promise<UpdateCheckResult>,
-    openDownload: (url: string) => ipcRenderer.invoke("updates:open-download", url) as Promise<{ ok: boolean; detail: string }>,
+    download: (kind: "nsis" | "portable") => ipcRenderer.invoke("updates:download", kind) as Promise<UpdateDownloadResult>,
+    cancel: () => ipcRenderer.invoke("updates:cancel") as Promise<{ ok: boolean; detail: string }>,
+    openRelease: (url: string) => ipcRenderer.invoke("updates:open-release", url) as Promise<{ ok: boolean; detail: string }>,
+    subscribe: (listener: (progress: UpdateDownloadProgress) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, progress: UpdateDownloadProgress) => listener(progress);
+      ipcRenderer.on("updates:progress", handler);
+      return () => ipcRenderer.removeListener("updates:progress", handler);
+    },
   },
   links: {
     /** 在系统浏览器中打开钉钉官方接入文档/后台链接（仅限 allowlist 主机） */
@@ -139,6 +199,7 @@ contextBridge.exposeInMainWorld("penguinPet", {
   },
   memory: {
     summary: () => ipcRenderer.invoke("memory:summary") as Promise<MemorySummary>,
+    automationStatus: () => ipcRenderer.invoke("memory:automation-status") as Promise<MemoryAutomationStatus>,
     list: (status?: MemoryEntryStatus) => ipcRenderer.invoke("memory:list", status) as Promise<MemoryEntry[]>,
     search: (query: string) => ipcRenderer.invoke("memory:search", query) as Promise<Array<{ entry: MemoryEntry; score: number }>>,
     approve: (id: string) => ipcRenderer.invoke("memory:approve", id) as Promise<{ ok: boolean; detail: string }>,
@@ -179,6 +240,10 @@ contextBridge.exposeInMainWorld("penguinPet", {
       };
     },
   },
+  launchAtStartup: {
+    getStatus: () => ipcRenderer.invoke("startup:status") as Promise<LaunchAtStartupStatus>,
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke("startup:set", enabled) as Promise<LaunchAtStartupStatus>,
+  },
   screenCapture: {
     listDisplays: () => ipcRenderer.invoke("screen-capture:displays") as Promise<DesktopCaptureDisplay[]>,
     getStatus: (agentId?: string) => ipcRenderer.invoke("screen-capture:status", agentId ?? "") as Promise<AgentWindowFollowStatus>,
@@ -191,12 +256,77 @@ contextBridge.exposeInMainWorld("penguinPet", {
   petStyles: {
     list: () => ipcRenderer.invoke("pet-styles:list") as Promise<PetStyle[]>,
     assets: (styleId: string) => ipcRenderer.invoke("pet-styles:assets", styleId) as Promise<PetStyleAssetUrls>,
+    protectedStart: (styleId: string, state: string) => ipcRenderer.invoke("pet-styles:protected-start", styleId, state) as Promise<import("../settings/types").ProtectedPetPlaybackInfo | null>,
+    protectedFrame: (id: string) => ipcRenderer.invoke("pet-styles:protected-frame", id) as Promise<import("../settings/types").ProtectedPetFrame | null>,
+    protectedStop: (id: string) => ipcRenderer.send("pet-styles:protected-stop", id),
     importFolder: () => ipcRenderer.invoke("pet-styles:import-folder") as Promise<PetStyleActionResult>,
     importState: (styleId: string, state: string) => ipcRenderer.invoke("pet-styles:import-state", styleId, state) as Promise<PetStyleActionResult>,
     addCustomState: (styleId: string, name: string) => ipcRenderer.invoke("pet-styles:add-custom-state", styleId, name) as Promise<PetStyleActionResult>,
     rename: (styleId: string, name: string) => ipcRenderer.invoke("pet-styles:rename", styleId, name) as Promise<PetStyleActionResult>,
     removeCustomState: (styleId: string, stateId: string) => ipcRenderer.invoke("pet-styles:remove-custom-state", styleId, stateId) as Promise<PetStyleActionResult>,
     remove: (styleId: string) => ipcRenderer.invoke("pet-styles:remove", styleId) as Promise<PetStyleActionResult>,
+  },
+  petStore: {
+    status: () => ipcRenderer.invoke("pet-store:client-status") as Promise<PetStoreClientSnapshot>,
+    register: (accountName: string, password: string) => ipcRenderer.invoke("pet-store:register", accountName, password) as Promise<PetStoreAuthActionResult>,
+    login: (accountName: string, password: string) => ipcRenderer.invoke("pet-store:login", accountName, password) as Promise<PetStoreAuthActionResult>,
+    wechatLoginStart: () => ipcRenderer.invoke("pet-store:wechat-login-start") as Promise<PetStoreWechatLoginStartResult>,
+    wechatLoginStatus: (ticket: string) => ipcRenderer.invoke("pet-store:wechat-login-status", ticket) as Promise<PetStoreWechatLoginStatusResult>,
+    logout: () => ipcRenderer.invoke("pet-store:logout") as Promise<PetStoreAuthActionResult>,
+    catalog: () => ipcRenderer.invoke("pet-store:catalog") as Promise<PetStoreCatalogSnapshot>,
+    entitlements: () => ipcRenderer.invoke("pet-store:entitlements") as Promise<PetStoreEntitlementsSnapshot>,
+    createOrder: (itemId: string) => ipcRenderer.invoke("pet-store:create-order", itemId) as Promise<PetStoreOrderActionResult>,
+    order: (orderId: string) => ipcRenderer.invoke("pet-store:order", orderId) as Promise<PetStoreOrderQueryResult>,
+    orders: () => ipcRenderer.invoke("pet-store:orders") as Promise<PetStoreOrdersSnapshot>,
+    removeRecentOrders: (orderIds: string[]) => ipcRenderer.invoke("pet-store:remove-recent-orders", orderIds) as Promise<import("../settings/types").PetStoreRecentOrderRemovalResult>,
+    paymentPresentation: (orderId: string) => ipcRenderer.invoke("pet-store:payment-presentation", orderId) as Promise<PetStorePaymentPresentationResult>,
+    downloadAndInstall: (orderId: string) => ipcRenderer.invoke("pet-store:download-install", orderId) as Promise<PetStorePurchaseInstallResult>,
+    redeem: (code: string) => ipcRenderer.invoke("pet-store:redeem", code) as Promise<PetStoreActionResult>,
+    // The bundle file is chosen and read in main. The Renderer passes only the pasted code.
+    installBundle: (code: string) => ipcRenderer.invoke("pet-store:install-bundle", code) as Promise<PetStoreInstallActionResult>,
+    startRewardedTrial: (itemId: string) => ipcRenderer.invoke("pet-store:start-rewarded-trial", itemId) as Promise<PetStoreActionResult>,
+  },
+  balanceQuota: {
+    status: () => ipcRenderer.invoke("balance-quota:status") as Promise<BalanceQuotaSnapshot>,
+    refresh: () => ipcRenderer.invoke("balance-quota:refresh") as Promise<BalanceQuotaSnapshot>,
+    subscribe: (listener: (snapshot: BalanceQuotaSnapshot) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, snapshot: BalanceQuotaSnapshot) => listener(snapshot);
+      ipcRenderer.on("balance-quota:changed", handler);
+      ipcRenderer.send("balance-quota:subscribe");
+      return () => ipcRenderer.removeListener("balance-quota:changed", handler);
+    },
+    providerStatus: () => ipcRenderer.invoke("balance-quota:providers-status") as Promise<BalanceQuotaProviderSnapshot[]>,
+    refreshProviders: () => ipcRenderer.invoke("balance-quota:providers-refresh") as Promise<BalanceQuotaProviderSnapshot[]>,
+    subscribeProviders: (listener: (snapshots: BalanceQuotaProviderSnapshot[]) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, snapshots: BalanceQuotaProviderSnapshot[]) => listener(snapshots);
+      ipcRenderer.on("balance-quota:providers-changed", handler);
+      ipcRenderer.send("balance-quota:providers-subscribe");
+      return () => ipcRenderer.removeListener("balance-quota:providers-changed", handler);
+    },
+  },
+  character3d: {
+    select: () => ipcRenderer.invoke("character3d:select") as Promise<Character3DActionResult>,
+    resolve: (assetId: string) => ipcRenderer.invoke("character3d:resolve", assetId) as Promise<Character3DResolveResult>,
+    status: () => ipcRenderer.invoke("character3d:status") as Promise<Character3DStatusSnapshot>,
+    reload: () => ipcRenderer.invoke("character3d:reload") as Promise<Character3DStatusSnapshot>,
+    preview: (settings: Character3DSettings) => ipcRenderer.send("character3d:preview", settings),
+    reportRuntimeStatus: (report: Character3DRuntimeStatusReport) => ipcRenderer.send("character3d:runtime-status", report),
+    subscribeStatus: (listener: (status: Character3DStatusSnapshot) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: Character3DStatusSnapshot) => listener(status);
+      ipcRenderer.on("character3d:status", handler);
+      ipcRenderer.send("character3d:subscribe-status");
+      return () => ipcRenderer.removeListener("character3d:status", handler);
+    },
+    onReload: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on("character3d:reload", handler);
+      return () => ipcRenderer.removeListener("character3d:reload", handler);
+    },
+    onPreview: (listener: (settings: Character3DSettings) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, settings: Character3DSettings) => listener(settings);
+      ipcRenderer.on("character3d:preview", handler);
+      return () => ipcRenderer.removeListener("character3d:preview", handler);
+    },
   },
   channels: {
     list: () => ipcRenderer.invoke("channels:list") as Promise<ChannelStatus[]>,

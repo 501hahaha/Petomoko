@@ -18,7 +18,7 @@ export interface TaskNotificationFormatInput {
 }
 
 export interface AgentEventNotificationFormatInput {
-  status: "processing" | "completed" | "failed" | "interrupted" | "waiting" | "input_required";
+  status: "processing" | "completed" | "failed" | "timeout" | "cancelled" | "interrupted" | "waiting" | "input_required";
   sourceName?: string;
   title?: string;
   message?: string;
@@ -49,6 +49,8 @@ const EVENT_STATUS_LABELS: Record<AgentEventNotificationFormatInput["status"], s
   processing: "处理中",
   completed: "任务完成",
   failed: "任务失败",
+  timeout: "任务超时",
+  cancelled: "任务已取消",
   interrupted: "任务中断",
   waiting: "等待中",
   input_required: "需要回复",
@@ -58,6 +60,8 @@ const EVENT_STATUS_ICONS: Record<AgentEventNotificationFormatInput["status"], st
   processing: "🟡",
   completed: "🟢",
   failed: "🔴",
+  timeout: "⏱",
+  cancelled: "⏹",
   interrupted: "🔴",
   waiting: "⏸",
   input_required: "💬",

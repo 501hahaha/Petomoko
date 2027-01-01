@@ -90,6 +90,7 @@ class IntegrationFailure extends Error {
 function settings(): ZeroTokenSettings {
   return {
     enabled: true,
+    mode: "chat-only",
     provider: CHATGPT_PROVIDER,
     baseUrl: "",
     runtimePath: "",

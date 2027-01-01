@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { screen } from "electron";
 import type { AgentConfig } from "../../agents/types";
+import { mapPhysicalMonitorToDisplay, readDisplayTopology, sameDisplayTopology, type CaptureTargetSource, type DisplayTopology, type DisplayTopologyEntry, type DisplayTopologyScreen } from "./displayTopology";
 
 const execFileAsync = promisify(execFile);
 const REFRESH_INTERVAL_MS = 1_500;
@@ -42,18 +42,16 @@ export interface AgentWindowCandidate {
   matchScore: number;
 }
 
-export type AgentWindowLocationSource = "native-window" | "last-known" | "system-default";
+export type AgentWindowLocationSource = "native-window" | "last-known" | "single-display" | "unresolved";
 
 export interface AgentWindowSnapshot {
   agentId: string;
   agentName: string;
-  processId: number | null;
-  processName: string | null;
-  windowHandle: string | null;
-  windowTitle: string | null;
-  windowRect: AgentWindowRect | null;
-  displayRegion: AgentWindowDisplayRegion | null;
-  display: Electron.Display;
+  displayId: string;
+  topology: DisplayTopology;
+  topologyEpoch: number;
+  topologyFingerprint: string;
+  display: DisplayTopologyEntry;
   source: AgentWindowLocationSource;
   visible: boolean;
   minimized: boolean;
@@ -64,45 +62,38 @@ export interface AgentWindowSnapshot {
 export interface AgentWindowFollowStatus {
   agentId: string;
   agentName: string;
-  displayId: string;
-  displayLabel: string;
-  displayBounds: { x: number; y: number; width: number; height: number };
-  logicalWidth: number;
-  logicalHeight: number;
-  pixelWidth: number;
-  pixelHeight: number;
-  scaleFactor: number;
-  source: AgentWindowLocationSource;
-  processId: number | null;
-  processName: string | null;
-  windowHandle: string | null;
-  windowTitle: string | null;
-  windowRect: AgentWindowRect | null;
-  nativeDisplayRegion: AgentWindowDisplayRegion | null;
-  updatedAt: number;
+  displayCount: number;
+  mode: "single" | "extended";
+  primaryDisplayId: string;
+  preferredDisplayId: string;
+  targetDisplayId: string;
+  targetSource: CaptureTargetSource;
+  targetAvailable: boolean;
+  targetUnavailableReason: string;
+  displays: DisplayTopologyEntry[];
+  updatedAt: string;
 }
 
 export function toAgentWindowFollowStatus(snapshot: AgentWindowSnapshot): AgentWindowFollowStatus {
-  const scaleFactor = Math.max(1, snapshot.display.scaleFactor || 1, (snapshot.displayRegion?.dpiX ?? 96) / 96);
+  const display = snapshot.display;
+  const singleDisplay = snapshot.topology.displayCount === 1 ? snapshot.topology.displays[0] : null;
+  const freshAgentDisplay = snapshot.source === "native-window" && snapshot.visible && !snapshot.minimized ? display : null;
+  const target = freshAgentDisplay ? { display: freshAgentDisplay, source: "agent-window" as const }
+    : singleDisplay ? { display: singleDisplay, source: "single-display" as const }
+      : null;
   return {
     agentId: snapshot.agentId,
     agentName: snapshot.agentName,
-    displayId: String(snapshot.display.id),
-    displayLabel: snapshot.display.label || String(snapshot.display.id),
-    displayBounds: { ...snapshot.display.bounds },
-    logicalWidth: Math.round(snapshot.display.bounds.width),
-    logicalHeight: Math.round(snapshot.display.bounds.height),
-    pixelWidth: Math.max(1, Math.round(snapshot.display.bounds.width * scaleFactor)),
-    pixelHeight: Math.max(1, Math.round(snapshot.display.bounds.height * scaleFactor)),
-    scaleFactor,
-    source: snapshot.source,
-    processId: snapshot.processId,
-    processName: snapshot.processName,
-    windowHandle: snapshot.windowHandle,
-    windowTitle: snapshot.windowTitle,
-    windowRect: snapshot.windowRect,
-    nativeDisplayRegion: snapshot.displayRegion,
-    updatedAt: snapshot.updatedAt,
+    displayCount: snapshot.topology.displayCount,
+    mode: snapshot.topology.mode,
+    primaryDisplayId: snapshot.topology.primaryDisplayId,
+    preferredDisplayId: "",
+    targetDisplayId: target?.display.id ?? "",
+    targetSource: target?.source ?? "unresolved",
+    targetAvailable: Boolean(target),
+    targetUnavailableReason: target ? "" : "Choose an active display or expose one fresh Agent window on an extended desktop.",
+    displays: snapshot.topology.displays,
+    updatedAt: new Date(snapshot.topology.observedAt).toISOString(),
   };
 }
 
@@ -119,22 +110,14 @@ interface NativeWindowRecord {
   monitor: AgentWindowDisplayRegion | null;
 }
 
-interface NativeScanResult {
+export interface NativeScanResult {
   windows: NativeWindowRecord[];
 }
 
 interface LastKnownLocation {
   displayId: string;
-  displayRegion: AgentWindowDisplayRegion | null;
-  windowRect: AgentWindowRect | null;
-  processId: number | null;
-  processName: string | null;
-  windowHandle: string | null;
-  windowTitle: string | null;
-  updatedAt: number;
+  topologyFingerprint: string;
 }
-
-type DisplayLike = Electron.Display;
 
 const WINDOWS_NATIVE_SCAN_SCRIPT = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
@@ -284,6 +267,7 @@ public static class PenguinNativeWindowScanCompiled {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         var rows = new List<Dictionary<string, object>>();
         var foreground = GetForegroundWindow();
+        var currentSessionId = Process.GetCurrentProcess().SessionId;
         var callback = new EnumWindowsProc((hWnd, lParam) => {
             if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd)) return true;
             uint processId;
@@ -299,7 +283,11 @@ public static class PenguinNativeWindowScanCompiled {
             if (!GetWindowRect(hWnd, out rect)) return true;
 
             var processName = "";
-            try { processName = Process.GetProcessById((int)processId).ProcessName ?? ""; } catch { }
+            try {
+                var windowProcess = Process.GetProcessById((int)processId);
+                if (windowProcess.SessionId != currentSessionId) return true;
+                processName = windowProcess.ProcessName ?? "";
+            } catch { return true; }
             Dictionary<string, object> monitor = null;
             // MONITOR_DEFAULTTONEAREST is also the documented largest-overlap
             // choice when a window intersects multiple monitors. This keeps
@@ -489,52 +477,24 @@ function matchesConfig(config: AgentConfig, row: NativeWindowRecord): boolean {
   return false;
 }
 
-function mapNativeDisplayToElectron(
+export function mapNativeDisplayToTopology(
+  screen: DisplayTopologyScreen,
+  topology: DisplayTopology,
   region: AgentWindowDisplayRegion,
-  displays: readonly DisplayLike[],
-): Electron.Display | null {
-  const nativeLabel = normalizeToken(region.deviceName);
-  const byLabel = displays.find((display) => normalizeToken(display.label ?? "") === nativeLabel);
-  if (byLabel) return byLabel;
-
-  // Native monitor coordinates can be physical while Electron bounds are
-  // logical. Compare both the raw and DPI-normalized rectangles.
-  let best: DisplayLike | null = null;
-  let bestScore = -Infinity;
-  for (const display of displays) {
-    const scale = Math.max(1, display.scaleFactor || 1, region.dpiX / 96);
-    const logical = {
-      left: region.left / scale,
-      top: region.top / scale,
-      right: region.right / scale,
-      bottom: region.bottom / scale,
-    };
-    const horizontal = Math.max(0, Math.min(display.bounds.x + display.bounds.width, logical.right) - Math.max(display.bounds.x, logical.left));
-    const vertical = Math.max(0, Math.min(display.bounds.y + display.bounds.height, logical.bottom) - Math.max(display.bounds.y, logical.top));
-    const overlap = horizontal * vertical;
-    const sizePenalty = Math.abs(display.bounds.width - logical.right + logical.left) + Math.abs(display.bounds.height - logical.bottom + logical.top);
-    const score = overlap * 10 - sizePenalty;
-    if (score > bestScore) {
-      bestScore = score;
-      best = display;
-    }
-  }
-  return best;
-}
-
-function systemDefaultDisplay(displays: readonly DisplayLike[], primaryId?: number): Electron.Display | null {
-  if (displays.length === 0) return null;
-  if (primaryId !== undefined) {
-    const primary = displays.find((display) => display.id === primaryId);
-    if (primary) return primary;
-  }
-  const origin = displays.find((display) => display.bounds.x <= 0 && display.bounds.x + display.bounds.width > 0 && display.bounds.y <= 0 && display.bounds.y + display.bounds.height > 0);
-  return origin ?? [...displays].sort((left, right) => Math.abs(left.bounds.x) + Math.abs(left.bounds.y) - Math.abs(right.bounds.x) - Math.abs(right.bounds.y))[0] ?? null;
+): DisplayTopologyEntry | null {
+  return mapPhysicalMonitorToDisplay(screen, topology, {
+    x: region.left,
+    y: region.top,
+    width: region.width,
+    height: region.height,
+  }, region.deviceName);
 }
 
 export interface AgentWindowTrackerOptions {
-  initialLastKnownDisplayIds?: Record<string, string>;
+  screen: DisplayTopologyScreen;
+  scanWindows?: () => Promise<NativeScanResult>;
   onDisplayChanged?: (agentId: string, displayId: string) => void;
+  onTargetInvalidated?: () => void;
 }
 
 export class AgentWindowTracker {
@@ -545,25 +505,19 @@ export class AgentWindowTracker {
   private refreshPromise: Promise<void> | null = null;
   private disposed = false;
 
-  constructor(private readonly options: AgentWindowTrackerOptions = {}) {
-    for (const [agentId, displayId] of Object.entries(options.initialLastKnownDisplayIds ?? {})) {
-      if (displayId.trim()) {
-        this.lastKnown.set(agentId, {
-          displayId: displayId.trim(),
-          displayRegion: null,
-          windowRect: null,
-          processId: null,
-          processName: null,
-          windowHandle: null,
-          windowTitle: null,
-          updatedAt: Date.now(),
-        });
-      }
-    }
-  }
+  constructor(private readonly options: AgentWindowTrackerOptions) {}
 
   setConfigs(configs: readonly AgentConfig[]): void {
     this.configs = new Map(configs.filter((config) => config.enabled !== false).map((config) => [config.id, config]));
+    for (const id of this.snapshots.keys()) if (!this.configs.has(id)) this.snapshots.delete(id);
+    for (const id of this.lastKnown.keys()) if (!this.configs.has(id)) this.lastKnown.delete(id);
+  }
+
+  invalidateTopology(): void {
+    this.snapshots.clear();
+    this.lastKnown.clear();
+    this.options.onTargetInvalidated?.();
+    if (!this.disposed) void this.refresh();
   }
 
   start(): void {
@@ -595,10 +549,15 @@ export class AgentWindowTracker {
 
   private async refreshInternal(): Promise<void> {
     if (this.configs.size === 0) return;
-    const displays = screen.getAllDisplays();
-    const fallback = systemDefaultDisplay(displays, screen.getPrimaryDisplay().id);
-    if (!fallback) return;
-    const scan = await scanNativeWindows();
+    try {
+    const before = readDisplayTopology(this.options.screen);
+    const scan = await (this.options.scanWindows ?? scanNativeWindows)();
+    const after = readDisplayTopology(this.options.screen);
+    if (!sameDisplayTopology(before, after)) {
+      this.snapshots.clear();
+      this.lastKnown.clear();
+      return;
+    }
     for (const config of this.configs.values()) {
       const candidates = scan.windows
         .filter((row) => matchesConfig(config, row))
@@ -616,45 +575,68 @@ export class AgentWindowTracker {
           matchScore: candidateScore(config, row),
         } satisfies AgentWindowCandidate))
         .sort((left, right) => right.matchScore - left.matchScore);
-      const selected = candidates[0] ?? null;
-      const currentDisplay = selected?.displayRegion ? mapNativeDisplayToElectron(selected.displayRegion, displays) : null;
+      const visibleCandidates = candidates.filter((candidate) => candidate.visible && !candidate.minimized && candidate.windowRect.width > 0 && candidate.windowRect.height > 0);
+      const mappedCandidates = visibleCandidates.flatMap((candidate) => {
+        if (!candidate.displayRegion) return [];
+        const display = mapNativeDisplayToTopology(this.options.screen, after, candidate.displayRegion);
+        return display ? [{ candidate, display }] : [];
+      });
+      const bestScore = mappedCandidates.length > 0 ? Math.max(...mappedCandidates.map((item) => item.candidate.matchScore)) : -Infinity;
+      const bestCandidates = mappedCandidates.filter((item) => item.candidate.matchScore === bestScore);
+      const bestDisplayIds = new Set(bestCandidates.map((item) => item.display.id));
+      const current = bestCandidates.length > 0 && bestDisplayIds.size === 1 ? bestCandidates[0] : null;
       const previous = this.lastKnown.get(config.id);
-      const isUsableCurrent = Boolean(selected && currentDisplay && selected.visible && !selected.minimized && selected.windowRect.width > 0 && selected.windowRect.height > 0);
-      const display = isUsableCurrent ? currentDisplay! : previous ? displays.find((item) => String(item.id) === previous.displayId) ?? fallback : fallback;
-      const source: AgentWindowLocationSource = isUsableCurrent ? "native-window" : previous && displays.some((item) => String(item.id) === previous.displayId) ? "last-known" : "system-default";
-      if (isUsableCurrent) {
-        const displayRegion = selected?.displayRegion ?? null;
-        const last: LastKnownLocation = {
-          displayId: String(display.id),
-          displayRegion,
-          windowRect: selected?.windowRect ?? null,
-          processId: selected?.processId ?? null,
-          processName: selected?.processName ?? null,
-          windowHandle: selected?.windowHandle ?? null,
-          windowTitle: selected?.title ?? null,
-          updatedAt: Date.now(),
-        };
-        const displayChanged = previous?.displayId !== last.displayId;
-        this.lastKnown.set(config.id, last);
-        if (displayChanged) this.options.onDisplayChanged?.(config.id, last.displayId);
+      let display: DisplayTopologyEntry | undefined;
+      let source: AgentWindowLocationSource = "unresolved";
+      let visible = false;
+      let minimized = false;
+      if (current) {
+        display = current.display;
+        source = "native-window";
+        visible = true;
+        const changed = previous?.displayId !== display.id;
+        this.lastKnown.set(config.id, { displayId: display.id, topologyFingerprint: after.fingerprint });
+        if (changed) this.options.onDisplayChanged?.(config.id, display.id);
+      } else if (visibleCandidates.length > 0) {
+        // A visible matching Agent with no unique monitor mapping is not a
+        // reason to reuse its earlier display or to guess the primary.
+        this.lastKnown.delete(config.id);
+        this.snapshots.delete(config.id);
+        continue;
+      } else if (previous?.topologyFingerprint === after.fingerprint) {
+        display = after.displays.find((item) => item.id === previous.displayId);
+        if (display) source = "last-known";
       }
-      const last = this.lastKnown.get(config.id);
+      if (!display && after.displays.length === 1) {
+        display = after.displays[0];
+        source = "single-display";
+      }
+      if (!display) {
+        this.snapshots.delete(config.id);
+        continue;
+      }
+      const selected = current?.candidate ?? null;
       this.snapshots.set(config.id, {
         agentId: config.id,
         agentName: config.displayName,
-        processId: selected?.processId ?? last?.processId ?? null,
-        processName: selected?.processName ?? last?.processName ?? null,
-        windowHandle: selected?.windowHandle ?? last?.windowHandle ?? null,
-        windowTitle: selected?.title ?? last?.windowTitle ?? null,
-        windowRect: selected?.windowRect ?? last?.windowRect ?? null,
-        displayRegion: selected?.displayRegion ?? last?.displayRegion ?? null,
+        displayId: display.id,
+        topology: after,
+        topologyEpoch: after.epoch,
+        topologyFingerprint: after.fingerprint,
         display,
         source,
-        visible: Boolean(selected?.visible && !selected.minimized),
-        minimized: Boolean(selected?.minimized),
+        visible,
+        minimized,
         updatedAt: Date.now(),
-        candidates,
+        candidates: selected ? [selected] : [],
       });
+    }
+    } catch {
+      // Lock, session switches and display reconfiguration can briefly leave
+      // Electron with no valid display geometry. Do not retain old targets.
+      this.snapshots.clear();
+      this.lastKnown.clear();
+      console.warn("[AgentWindowTracker] display refresh unavailable; cached targets cleared");
     }
   }
 }
@@ -670,11 +652,8 @@ async function scanNativeWindows(): Promise<NativeScanResult> {
     const output = result.stdout.trim();
     if (!output) return { windows: [] };
     return normalizeNativeScan(JSON.parse(output));
-  } catch (error) {
-    const detail = error && typeof error === "object" && "stderr" in error
-      ? String((error as { stderr?: unknown }).stderr || (error as { message?: unknown }).message || error)
-      : error instanceof Error ? error.message : error;
-    console.warn("[AgentWindowTracker] native window scan failed", detail);
+  } catch {
+    console.warn("[AgentWindowTracker] native window scan failed");
     return { windows: [] };
   }
 }

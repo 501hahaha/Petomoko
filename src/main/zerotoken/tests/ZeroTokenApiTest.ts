@@ -230,6 +230,7 @@ class GatewayTestProvider implements ModelProviderClient {
   maxActive = 0;
   abortCalls = 0;
   private abortPending: (() => void) | null = null;
+  private holdTimer: ReturnType<typeof setTimeout> | null = null;
 
   async chatCompletion(request: ModelProviderChatRequest): Promise<string> {
     this.active += 1;
@@ -237,8 +238,12 @@ class GatewayTestProvider implements ModelProviderClient {
     try {
       if (request.messages.some((message) => message.content === "hold")) {
         await new Promise<void>((resolve) => {
-          this.abortPending = resolve;
-          setTimeout(resolve, 10_000);
+          this.abortPending = () => {
+            if (this.holdTimer) clearTimeout(this.holdTimer);
+            this.holdTimer = null;
+            resolve();
+          };
+          this.holdTimer = setTimeout(resolve, 10_000);
         });
       } else {
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -246,6 +251,8 @@ class GatewayTestProvider implements ModelProviderClient {
       request.onProgress?.("thinking", "OK");
       return "OK";
     } finally {
+      if (this.holdTimer) clearTimeout(this.holdTimer);
+      this.holdTimer = null;
       this.abortPending = null;
       this.active -= 1;
     }

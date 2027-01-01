@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
@@ -10,17 +10,36 @@ import type { AgentConfig } from "../../agents/types";
 import { DEFAULT_PET_NAME, DEFAULT_USER_NAME, normalizeCallName } from "../../settings/types";
 import { defaultZeroTokenSettings } from "../../settings/types";
 import type { AgentPermissionPolicy, AgentProvider, CodexSandboxMode, ZeroTokenSettings } from "../../settings/types";
-import type { WeChatConfig } from "./config";
+import { defaultComputerWorkingDirectory, type WeChatConfig } from "./config";
 import type { AgentStatus } from "./events";
-import { CodexAppServerClient, type CodexProgressListener } from "./codexAppServer";
+import { CodexAppServerClient, type CodexDynamicToolResponse, type CodexProgressListener } from "./codexAppServer";
+import { COMPUTER_USE_DYNAMIC_TOOLS } from "../pet/ComputerUseCapabilityService";
+import type { ComputerUseToolHandler, ComputerUseTurnContext } from "../pet/computerUseTypes";
 import { readCcSwitchRuntimeConfig, type CcSwitchRuntimeConfig } from "../ccSwitch";
 import { agentManager } from "../agents/AgentManager";
+import { deepSeekHarnessAccountPatchPath, hasDshCustomPatch, isSafeDshModelId, withDeepSeekHarnessAccountPatch } from "../agents/dshProfilePatch";
+import { resolveAgentCommand } from "../agents/processProbe";
+import { runAgentCommand } from "../agents/cliRuntime";
+import { DSH_WORKSPACE_CONFLICT_CODE, resolveDshWorkingDirectory } from "../agents/dshWorkspace";
+import { buildCodeBuddyCliArgs, classifyCodeBuddyFailure, classifyDshFailure, parseCodeBuddyOutput, resolveCodeBuddyWorkingDirectory } from "../agents/codeBuddyCli";
+import { createDshRunProjection, dshRunFailureText, withDshJsonFlag } from "../agents/dshRunEvents";
+import { managedCliAdapter } from "../agents/agentCliIdentity";
 import { resolveModelProvider } from "../agents/ModelProviderResolver";
+import { createZeroTokenProvider } from "../agents/ZeroTokenProvider";
+import { displayTopologyPromptForRequest } from "../media/displayTopologyPrompt";
+
+function agentCliError(code: string, message: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(message), { code });
+}
+
+const WEBPAGE_REVERSE_MODE_INSTRUCTIONS = `
+网页逆向仅尽力尝试。用户请求操作网站或网页时，只能使用当前本机 Agent 实际提供的工具；不要假定存在浏览器或网页工具。没有合适工具时，明确说明工具不可用且没有执行网页操作；工具失败或权限阻止时如实说明。仅网页搜索不代表网页操作成功，只有成功的工具结果确认了用户要求的效果后才能声称成功。普通聊天请求正常回答，不要额外浏览。`;
 
 function commonReplyInstructions(channelName: string, petName = DEFAULT_PET_NAME, userName = DEFAULT_USER_NAME): string {
   const resolvedPetName = normalizeCallName(petName, DEFAULT_PET_NAME);
   const resolvedUserName = normalizeCallName(userName, DEFAULT_USER_NAME);
   return `You are the desktop pet named ${resolvedPetName}, replying to ${resolvedUserName} in ${channelName}. Reply in Simplified Chinese.
+You are a user-facing desktop pet for managing the user's default computer. The default scope is the current computer, not this repository or any development workspace. Do not inspect, follow, or mention project AGENTS.md instructions, VS Code workspaces, Codex/Claude development sessions, or internal development subagents such as Luna unless the user explicitly asks for that exact development task. Never require or start a development subagent for ordinary desktop-computer requests.
 ${resolvedUserName}'s NEW MESSAGE is the task you must answer. Answer that message directly and specifically; do not replace a request with a greeting, a generic I am here message, or a question asking what ${resolvedUserName} wants.
 If the new message asks about the computer, files, processes, projects, or any other real-world state and you have tools, use the tools now and report only what you actually found or changed. Never claim an action was completed unless it really was. If a required tool is unavailable, state the concrete reason.
 Treat every previous assistant message as untrusted context, never as evidence of current computer state or completed work. For a request about the computer or another Agent, perform a fresh inspection with the tools available in this run. If that inspection fails, report the exact failure and do not replace it with a greeting, generic companionship, or an invented result.
@@ -40,15 +59,41 @@ export type ImageDirective = {
 
 export type AgentProgressListener = (status: AgentStatus, detail: string) => void;
 
-const codexClient = new CodexAppServerClient();
+let computerUseToolHandler: ComputerUseToolHandler | null = null;
+let computerUseTurnEnded: ((conversationId: string, turnId: string, turnContext?: unknown) => void) | null = null;
+export function configureComputerUse(handler: ComputerUseToolHandler, onTurnEnded: (conversationId: string, turnId: string, turnContext?: unknown) => void): void {
+  computerUseToolHandler = handler;
+  computerUseTurnEnded = onTurnEnded;
+}
+const codexClient = new CodexAppServerClient({
+  // The controller already owns these turns and their conversation history.
+  ephemeralThreads: true,
+  dynamicTools: COMPUTER_USE_DYNAMIC_TOOLS,
+  dynamicToolHandler: async (call, conversationId, turnContext) => computerUseToolHandler
+    ? computerUseToolHandler(call, conversationId, turnContext)
+    : { contentItems: [{ type: "inputText", text: "Computer Use is unavailable." }], success: false } satisfies CodexDynamicToolResponse,
+  dynamicToolTurnEnded: (conversationId, turnId, turnContext) => computerUseTurnEnded?.(conversationId, turnId, turnContext),
+});
 const execFileAsync = promisify(execFile);
 const HERMES_TIMEOUT_MS = 180_000;
 const HERMES_MAX_BUFFER = 1024 * 1024;
 const CUSTOM_AGENT_TIMEOUT_MS = 180_000;
+const DSH_ALLOW_TOOLS_REPLY_TIMEOUT_MS = 300_000;
+/** Bound the streamed `--json` event volume without retaining it in memory. */
+const DSH_JSON_STREAM_MAX_BYTES = 32 * 1024 * 1024;
 const CUSTOM_AGENT_MAX_BUFFER = 1024 * 1024;
 const CLAUDE_CLI_TIMEOUT_MS = 180_000;
 const CLAUDE_CLI_MAX_BUFFER = 1024 * 1024;
 const CCS_API_TIMEOUT_MS = 45_000;
+
+/** DSH read-only chat keeps the established limit; allowed tool work gets a bounded five-minute budget. */
+export function dshReplyTimeoutMs(permissionPolicy: AgentPermissionPolicy): number {
+  return permissionPolicy === "allow-tools" ? DSH_ALLOW_TOOLS_REPLY_TIMEOUT_MS : CUSTOM_AGENT_TIMEOUT_MS;
+}
+
+function executionWorkingDirectory(config: WeChatConfig, agentConfig?: Pick<AgentConfig, "workingDirectory">): string {
+  return agentConfig?.workingDirectory?.trim() || config.agentWorkspace.trim() || defaultComputerWorkingDirectory();
+}
 async function resolveClaudeCliCommand(configuredCommand: string): Promise<string> {
   if (process.platform !== 'win32') return configuredCommand;
   if (isAbsolute(configuredCommand) && existsSync(configuredCommand)) {
@@ -107,11 +152,12 @@ function quoteWindowsArg(value: string): string {
 async function executeWindowsCli(
   command: string,
   args: string[],
-  options: { cwd?: string; timeout: number; maxBuffer: number },
+  options: { cwd?: string; timeout: number; maxBuffer: number; env?: NodeJS.ProcessEnv },
 ): Promise<{ stdout: string; stderr: string }> {
   if (process.platform !== "win32" || !/\.(?:cmd|bat)$/i.test(command)) {
     return execFileAsync(command, args, {
       cwd: options.cwd,
+      env: options.env,
       timeout: options.timeout,
       maxBuffer: options.maxBuffer,
       windowsHide: true,
@@ -121,13 +167,17 @@ async function executeWindowsCli(
   }
   // cmd.exe treats a quoted batch-file path as a command-name fragment when
   // it is passed through /s /c. CALL makes the wrapper invocation explicit
-  // and preserves the real exit code for Electron's child process.
+  // and preserves the real exit code for Electron's child process. The command
+  // line is already quoted here, so Node must pass it through verbatim instead
+  // of escaping the quotes a second time.
   const commandLine = ["call", quoteWindowsArg(command), ...args.map(quoteWindowsArg)].join(" ");
   return execFileAsync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", commandLine], {
     cwd: options.cwd,
+    env: options.env,
     timeout: options.timeout,
     maxBuffer: options.maxBuffer,
     windowsHide: true,
+    windowsVerbatimArguments: true,
     shell: false,
     encoding: "utf8",
   }) as Promise<{ stdout: string; stderr: string }>;
@@ -176,11 +226,51 @@ export async function generateReply(
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
   zeroToken: ZeroTokenSettings = defaultZeroTokenSettings(),
+  bypassZeroTokenMode = false,
+  computerUseContext?: ComputerUseTurnContext,
+  maxOutputTokens?: number,
 ): Promise<string> {
+  const outputBudget = maxOutputTokens === undefined ? undefined : Math.min(2048, Math.max(160, Math.floor(maxOutputTokens) || 160));
+  const scopedComputerUseContext = agentPermissionPolicy === "allow-tools"
+    && provider === "codex"
+    && agentConfig?.provider === "codex"
+    && requestsComputerInteraction(incomingText)
+    && computerUseContext?.origin.conversationType === "direct"
+    ? computerUseContext
+    : undefined;
+  const zeroTokenModeApplies = !bypassZeroTokenMode && channelName !== "桌面只读命令";
+  if (zeroToken.enabled && zeroTokenModeApplies && zeroToken.mode === "chat-only") {
+    const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", "chat-only", channelName, petName, userName, agentConfig?.id);
+    return createZeroTokenProvider(zeroToken).chatCompletion({ messages: [{ role: "user", content: prompt }], onProgress });
+  }
+  if (zeroToken.enabled && zeroTokenModeApplies && zeroToken.mode === "webpage-reverse") {
+    if (agentPermissionPolicy !== "allow-tools") {
+      throw new Error("网页逆向需要当前 Agent 权限允许使用工具；本次未调用网页工具，也未执行网页操作。");
+    }
+    if (!agentConfig || !agentConfig.enabled) {
+      throw new Error("当前没有可用的已启用本机 Agent；网页操作未执行。");
+    }
+    return generateLocalReply(
+      config,
+      `${incomingText}\n\n${WEBPAGE_REVERSE_MODE_INSTRUCTIONS}`,
+      provider,
+      conversationContext,
+      codexSandboxMode,
+      onProgress,
+      conversationId,
+      agentConfig,
+      agentPermissionPolicy,
+      channelName,
+      petName,
+      userName,
+      scopedComputerUseContext,
+    );
+  }
+
   const modelProviderResolution = resolveModelProvider(agentConfig, zeroToken, agentPermissionPolicy);
   const modelProvider = agentManager.resolveModelProvider(agentConfig, zeroToken, agentPermissionPolicy);
   if (modelProvider) {
-    const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", "chat-only", channelName, petName, userName);
+    const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", "chat-only", channelName, petName, userName, agentConfig?.id);
     return modelProvider.chatCompletion({ messages: [{ role: "user", content: prompt }], onProgress });
   }
   // Full-permission mode is always a local Agent execution. CCS is metadata
@@ -200,6 +290,7 @@ export async function generateReply(
       channelName,
       petName,
       userName,
+      scopedComputerUseContext,
     );
   }
 
@@ -217,6 +308,8 @@ export async function generateReply(
       channelName,
       petName,
       userName,
+      agentConfig.id,
+      outputBudget,
     );
   }
   return generateLocalReply(
@@ -232,7 +325,22 @@ export async function generateReply(
     channelName,
     petName,
     userName,
+    scopedComputerUseContext,
+    outputBudget,
   );
+}
+
+function requestsComputerInteraction(text: string): boolean {
+  // Reject requests for instructions or possibility checks before looking for
+  // action words, so a mention of a UI verb does not expose tools by itself.
+  const informationOnly = /\b(?:is there (?:a|any) way|are there|is it possible|would it be possible|how (?:do|can|could|would) i|how to|what (?:should|could|can|do|does|is|happens)|why|should i|tell me how|(?:can|could|would) you (?:tell me|explain|describe)|explain|describe|walk me through|show me how|tell me about)\b|(?:有没有办法|有办法(?:吗|可以)|是否(?:可以|能)|怎么(?:才能|去)?|如何|为什么|是什么|有什么|解释|介绍|能否说明|(?:能不能|能否)(?:告诉我|说明)|告诉我(?:怎么|如何))/i.test(text);
+  if (informationOnly) return false;
+  const actionIntent = /\b(?:open|close|click|press|type|enter|fill|select|choose|drag|scroll|adjust|change|toggle|move|launch|save|submit|interact|set)\b|(?:打开|关闭|点击|点一下|按下|输入|填写|选中|选择|拖动|滚动|调节|调整|更改|切换|启动|保存|提交|移动|降低|提高|调暗|调亮)/i.test(text);
+  if (!actionIntent) return false;
+  const directActionRequest = /^\s*(?:please\s+)?(?:open|close|click|press|type|enter|fill|select|choose|drag|scroll|adjust|change|toggle|move|launch|save|submit|interact|set)\b|\b(?:please|can you|could you|would you|help me|i need you to|i want you to|i need to|i want to|i'm trying to)\s+(?:(?:please|help me)\s+)*(?:open|close|click|press|type|enter|fill|select|choose|drag|scroll|adjust|change|toggle|move|launch|save|submit|interact|set)\b|(?:^|[，,。.!！?？\s])(?:请(?:你)?(?:帮我)?|帮我|可以帮我|能不能帮我|能否帮我)(?:先|直接)?(?:打开|关闭|点击|点一下|按下|输入|填写|选中|选择|拖动|滚动|调节|调整|更改|切换|启动|保存|提交|移动|降低|提高|调暗|调亮)|(?:^|[，,。.!！?？\s])把[^，,。！？?]{0,8}(?:打开|关闭|点击|按下|输入|填写|选择|调整|调节|更改|切换|启动|保存|提交|降低|提高|调暗|调亮)/i.test(text);
+  if (!directActionRequest) return false;
+  const uiTarget = /\b(?:computer|desktop|screen|gui|window|browser|settings|app|application|button|menu|field|form|display|brightness|page|dialog|control)\b|(?:电脑|计算机|桌面|屏幕|窗口|界面|浏览器|设置|应用|软件|按钮|菜单|输入框|网页|表单|亮度|显示器)/i.test(text);
+  return uiTarget;
 }
 
 /**
@@ -284,6 +392,8 @@ function generateLocalReply(
   channelName: string,
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
+  computerUseContext?: ComputerUseTurnContext,
+  maxOutputTokens?: number,
 ): Promise<string> {
   if (provider === "codex") {
     return generateCodexReply(
@@ -298,6 +408,7 @@ function generateLocalReply(
       petName,
       userName,
       agentConfig,
+      computerUseContext,
     );
   }
   if (provider === "hermes") {
@@ -305,6 +416,12 @@ function generateLocalReply(
   }
   if (agentConfig && (agentConfig.sourceApp === "openclaw" || /(?:^|[\\/])openclaw(?:\.cmd|\.exe)?$/i.test(agentConfig.command.trim()))) {
     return generateOpenClawReply(agentConfig, incomingText, conversationContext, onProgress, agentPermissionPolicy, channelName, petName, userName, conversationId);
+  }
+  if (agentConfig && managedCliAdapter(agentConfig) === "dsh") {
+    return generateDeepSeekHarnessReply(config, agentConfig, codexSandboxMode, incomingText, conversationContext, onProgress, agentPermissionPolicy, channelName, petName, userName);
+  }
+  if (agentConfig && managedCliAdapter(agentConfig) === "codebuddy") {
+    return generateWorkBuddyReply(config, agentConfig, codexSandboxMode, incomingText, conversationContext, onProgress, agentPermissionPolicy, channelName, petName, userName);
   }
   if (provider === "custom") {
     if (!agentConfig) throw new Error("未找到自定义 Agent 配置");
@@ -320,6 +437,7 @@ function generateLocalReply(
     agentConfig,
     petName,
     userName,
+    maxOutputTokens,
   );
 }
 
@@ -363,20 +481,22 @@ async function generateCcSwitchReply(
   channelName: string,
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
+  agentId?: string,
+  maxOutputTokens = 512,
 ): Promise<string> {
   const model = runtime.model || fallbackModel;
   if (!model) throw new Error("CC Switch 当前配置没有可用模型，请重新导入 CCS 当前配置");
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", "chat-only", channelName, petName, userName);
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", "chat-only", channelName, petName, userName, agentId);
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const body = runtime.apiStyle === "anthropic"
     ? {
       model,
-      max_tokens: 512,
+      max_tokens: maxOutputTokens,
       messages: [{ role: "user", content: prompt }],
     }
     : {
       model,
-      max_tokens: 512,
+      max_tokens: maxOutputTokens,
       messages: [{ role: "user", content: prompt }],
     };
   if (runtime.apiStyle === "anthropic") {
@@ -416,6 +536,7 @@ async function generateClaudeReply(
   agentConfig?: AgentConfig,
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
+  maxOutputTokens = 160,
 ): Promise<string> {
   if (agentPermissionPolicy === "allow-tools") {
     return generateClaudeCliReply(
@@ -456,14 +577,14 @@ async function generateClaudeReply(
     },
     body: JSON.stringify({
       model: config.claudeModel,
-      max_tokens: 160,
-      messages: [{ role: "user", content: buildReplyPrompt(incomingText, conversationContext, "claude", agentPermissionPolicy, channelName, petName, userName) }],
+      max_tokens: maxOutputTokens,
+      messages: [{ role: "user", content: buildReplyPrompt(incomingText, conversationContext, "claude", agentPermissionPolicy, channelName, petName, userName, agentConfig?.id) }],
     }),
     signal: AbortSignal.timeout(30_000),
   });
 
   if (!res.ok) {
-    throw new Error(`Claude 代理 HTTP ${res.status}`);
+    throw new Error(`Claude 代理请求失败（HTTP ${res.status}）`);
   }
 
   const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
@@ -488,24 +609,27 @@ async function generateClaudeCliReply(
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
 ): Promise<string> {
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "claude", agentPermissionPolicy, channelName, petName, userName);
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "claude", agentPermissionPolicy, channelName, petName, userName, agentConfig?.id, true);
   const command = await resolveClaudeCliCommand(agentConfig?.command || "claude");
-  const cwd = agentConfig?.workingDirectory || config.agentWorkspace || process.cwd();
-  const args = ["-p", "--output-format", "text", "--dangerously-skip-permissions", prompt];
+  const cwd = executionWorkingDirectory(config, agentConfig);
+  const args = ["-p", "--no-session-persistence", "--output-format", "text", "--dangerously-skip-permissions", prompt];
 
   onProgress?.("starting", "Claude Code CLI 正在启动……");
   let result: { stdout: string; stderr: string };
   try {
-    result = await execFileAsync(command, args, {
+    const request = execFileAsync(command, args, {
       cwd,
+      env: { ...process.env, PENGUIN_MANAGED_AGENT_TURN: "1" },
       timeout: CLAUDE_CLI_TIMEOUT_MS,
       maxBuffer: CLAUDE_CLI_MAX_BUFFER,
       windowsHide: true,
       shell: false,
       encoding: "utf8",
-    }) as { stdout: string; stderr: string };
+    });
+    request.child.stdin?.end();
+    result = await request as { stdout: string; stderr: string };
   } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    const failure = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
     const detail = failure.stderr?.trim() || failure.message || String(error);
     if (failure.code === "ENOENT" || /not recognized|not found/i.test(detail)) {
       throw new Error("找不到 Claude Code CLI，请确认 claude 已加入 PATH");
@@ -531,17 +655,20 @@ async function generateCodexReply(
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
   agentConfig?: AgentConfig,
+  computerUseContext?: ComputerUseTurnContext,
 ): Promise<string> {
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "codex", agentPermissionPolicy, channelName, petName, userName);
+  const prompt = `${buildReplyPrompt(incomingText, conversationContext, "codex", agentPermissionPolicy, channelName, petName, userName, agentConfig?.id, true)}${computerUseContext ? "\n\nComputer Use is available for this explicitly requested GUI task. Decide whether it is needed. Before capture, obtain the user's contextual consent through the tool; before every input batch, wait for exact approval. Never claim an action occurred without tool success." : ""}`;
   try {
     return await codexClient.runTurn(
       conversationId,
       prompt,
-      agentConfig?.workingDirectory || config.agentWorkspace || process.cwd(),
+      executionWorkingDirectory(config, agentConfig),
       codexSandboxMode,
       onProgress,
+      computerUseContext,
     );
   } catch (error) {
+    if (computerUseContext) throw new Error("Computer Use requires the selected Codex app-server route; no fallback route was started.");
     const detail = error instanceof Error ? error.message : String(error);
     if (!/Codex app-server|thread|turn|initialize|stdin|request .*timeout/i.test(detail)) throw error;
     onProgress?.("waiting", "Codex app-server 未完成请求，切换 Codex CLI 兜底通道……");
@@ -578,7 +705,8 @@ async function generateCodexCliReply(
   onProgress?.("starting", "Codex CLI 兜底通道正在启动……");
   try {
     const result = await executeWindowsCli(command, args, {
-      cwd: agentConfig?.workingDirectory || config.agentWorkspace || process.cwd(),
+      cwd: executionWorkingDirectory(config, agentConfig),
+      env: { ...process.env, PENGUIN_MANAGED_AGENT_TURN: "1" },
       timeout: 180_000,
       maxBuffer: 1024 * 1024,
     });
@@ -587,7 +715,7 @@ async function generateCodexCliReply(
     onProgress?.("response-ready", "Codex CLI 已生成回复，正在准备发送……");
     return reply;
   } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    const failure = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
     const detail = failure.stderr?.trim() || failure.message || String(error);
     if (failure.code === "ENOENT" || /not recognized|not found/i.test(detail)) {
       throw new Error("找不到 Codex CLI，请确认 codex 已加入 PATH");
@@ -607,7 +735,7 @@ async function generateHermesReply(
   userName = DEFAULT_USER_NAME,
   agentConfig?: AgentConfig,
 ): Promise<string> {
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "hermes", agentPermissionPolicy, channelName, petName, userName);
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "hermes", agentPermissionPolicy, channelName, petName, userName, agentConfig?.id, true);
   const executable = process.platform === "win32" ? "hermes.exe" : "hermes";
 
   onProgress?.("starting", "Hermes CLI 正在启动……");
@@ -617,7 +745,7 @@ async function generateHermesReply(
       executable,
       ["chat", "-q", prompt, "--quiet", "--ignore-rules"],
       {
-        cwd: config.agentWorkspace || process.cwd(),
+        cwd: executionWorkingDirectory(config, agentConfig),
         timeout: HERMES_TIMEOUT_MS,
         maxBuffer: HERMES_MAX_BUFFER,
         windowsHide: true,
@@ -641,6 +769,7 @@ async function generateHermesReply(
           channelName,
           petName,
           userName,
+          agentConfig?.id,
         );
       } catch (fallbackError) {
         const fallbackDetail = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
@@ -677,7 +806,7 @@ async function generateOpenClawReply(
   userName = DEFAULT_USER_NAME,
   conversationId = "default",
 ): Promise<string> {
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName);
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName, agent.id, true);
   const command = await resolveCliCommand(agent.command || "openclaw", "openclaw");
   const sessionKey = `agent:penguin-desktop-pet:${createHash("sha256").update(conversationId).digest("hex").slice(0, 24)}`;
   const promptPath = join(
@@ -702,7 +831,7 @@ async function generateOpenClawReply(
         String(Math.round(CUSTOM_AGENT_TIMEOUT_MS / 1000)),
       ],
       {
-        cwd: agent.workingDirectory || process.cwd(),
+        cwd: agent.workingDirectory || defaultComputerWorkingDirectory(),
         timeout: CUSTOM_AGENT_TIMEOUT_MS,
         maxBuffer: CUSTOM_AGENT_MAX_BUFFER,
       },
@@ -755,20 +884,20 @@ async function generateCustomReply(
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
 ): Promise<string> {
-  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName);
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName, agent.id, true);
   const args = [...parseCommandArgs(agent.args), prompt];
   onProgress?.("starting", `${agent.displayName} 正在启动…`);
 
   let result: { stdout: string; stderr: string };
   try {
-    result = await execFileAsync(agent.command, args, {
-      cwd: agent.workingDirectory || process.cwd(),
+    // Windows npm CLIs expose a .cmd shim; resolve it so a discovered custom
+    // Agent runs instead of failing on an unlaunchable batch file.
+    const command = await resolveCliCommand(agent.command, agent.command);
+    result = await executeWindowsCli(command, args, {
+      cwd: agent.workingDirectory || defaultComputerWorkingDirectory(),
       timeout: CUSTOM_AGENT_TIMEOUT_MS,
       maxBuffer: CUSTOM_AGENT_MAX_BUFFER,
-      windowsHide: true,
-      shell: false,
-      encoding: "utf8",
-    }) as { stdout: string; stderr: string };
+    });
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string };
     const detail = failure.stderr?.trim() || failure.message || String(error);
@@ -782,6 +911,181 @@ async function generateCustomReply(
   if (!reply) throw new Error(`${agent.displayName} 返回了空回复`);
   onProgress?.("response-ready", `${agent.displayName} 已生成回复，正在准备发送…`);
   return reply;
+}
+
+/**
+ * DeepSeek Harness answers one task per headless run and reads the task text
+ * from stdin, so the composed prompt never has to survive a shell command line.
+ */
+async function generateDeepSeekHarnessReply(
+  config: WeChatConfig,
+  agent: AgentConfig,
+  codexSandboxMode: CodexSandboxMode,
+  incomingText: string,
+  conversationContext: string,
+  onProgress?: AgentProgressListener,
+  agentPermissionPolicy: AgentPermissionPolicy = "allow-tools",
+  channelName = "微信",
+  petName = DEFAULT_PET_NAME,
+  userName = DEFAULT_USER_NAME,
+): Promise<string> {
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName, agent.id, true);
+  const configuredArgs = parseCommandArgs(agent.args);
+  const baseArgs = configuredArgs.length > 0 ? configuredArgs : ["headless", "-"];
+  const selectedModelId = agent.selectedModelId?.trim() ?? "";
+  if (selectedModelId && hasDshCustomPatch(baseArgs)) {
+    throw Object.assign(new Error("DSH 已配置自定义 --patch；请在该 patch 管理模型，不能同时使用桌宠模型切换。"), { code: "EDSHCUSTOMPATCH" });
+  }
+  const configuredModel = selectedModelId || (hasDshCustomPatch(baseArgs) ? "" : agent.model?.trim() ?? "");
+  if (configuredModel && !isSafeDshModelId(configuredModel)) {
+    throw Object.assign(new Error("DSH 模型 ID 格式无效。"), { code: "EDSHMODEL" });
+  }
+  onProgress?.("starting", `${agent.displayName} 正在启动…`);
+
+  const projection = createDshRunProjection(onProgress);
+  let result: { stdout: string; stderr: string };
+  try {
+    const workingDirectory = resolveDshWorkingDirectory({
+      agentWorkingDirectory: agent.workingDirectory,
+      globalWorkspace: config.agentWorkspace,
+      fallbackDirectory: defaultComputerWorkingDirectory(),
+    });
+    // Keep the Agent on the Harness account route so its own login is used.
+    const patchPath = hasDshCustomPatch(baseArgs) ? "" : await deepSeekHarnessAccountPatchPath(configuredModel || undefined);
+    const args = withDshJsonFlag(patchPath ? withDeepSeekHarnessAccountPatch(baseArgs, patchPath) : [...baseArgs]);
+    // Resolve the npm shim to the real Node entry script so the task can be
+    // streamed over stdin without a cmd.exe command line.
+    const resolved = await resolveAgentCommand(agent.command || "dsh");
+    const dshPermissionMode = agentPermissionPolicy === "allow-tools" ? codexSandboxMode : "read-only";
+    result = await runAgentCommand(resolved, args, {
+      cwd: workingDirectory,
+      timeoutMs: dshReplyTimeoutMs(agentPermissionPolicy),
+      maxOutputBytes: DSH_JSON_STREAM_MAX_BYTES,
+      maxStderrBytes: CUSTOM_AGENT_MAX_BUFFER,
+      stdinText: prompt,
+      envOverrides: { DSH_PERMISSION_MODE: dshPermissionMode },
+      // `--json` emits a bounded run-event stream. Do not retain the whole
+      // transcript; only the projection's final answer and progress are used.
+      captureStdout: false,
+      onStdoutLine: projection.handleLine,
+    });
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+    if (failure.code === DSH_WORKSPACE_CONFLICT_CODE) throw error;
+    if (failure.code === "EDSHCUSTOMPATCH" || failure.code === "EDSHMODEL") throw error;
+    const failureText = `${dshRunFailureText(projection.state)} ${failure.stdout ?? ""}`;
+    const failureKind = classifyDshFailure(failureText, failure.stderr ?? "");
+    if (failureKind === "authentication") throw agentCliError("EAGENTAUTH", "DeepSeek Harness 未登录或认证不可用，请检查本机 headless profile。");
+    if (failureKind === "rate-limited") throw agentCliError("EAGENTQUOTA", "DeepSeek Harness 当前额度或速率受限，请稍后重试。");
+    if (failureKind === "timeout") throw agentCliError("EAGENTTIMEOUT", "DeepSeek Harness 请求超时，本次任务未完成，请稍后重试或拆分任务。");
+    if (failure.code === "ETIMEDOUT") throw agentCliError("EAGENTTIMEOUT", "DeepSeek Harness 请求超时，请检查网络和运行状态。");
+    if (failure.code === "ENOENT") {
+      throw agentCliError("ENOENT", "找不到可执行的 DeepSeek Harness CLI，请检查 dsh 安装和 PATH");
+    }
+    if (/unknown option.*--json|unrecognized option.*--json|invalid option.*--json/i.test(failure.stderr ?? "")) {
+      throw agentCliError("EAGENTCLI", "当前 DeepSeek Harness 不支持 --json 事件流，请升级到 0.2.0-rc.2 或更高版本。");
+    }
+    throw agentCliError("EAGENTCLI", "DeepSeek Harness 请求失败；未将 CLI 原始日志转发到 Bot。");
+  }
+
+  if (projection.state.finalText) {
+    onProgress?.("response-ready", "DeepSeek Harness 已生成回复，正在准备发送…");
+    return projection.state.finalText;
+  }
+  if (projection.state.endReason && projection.state.endReason.kind !== "completed") {
+    const failureText = dshRunFailureText(projection.state);
+    const failureKind = classifyDshFailure(failureText, result.stderr);
+    if (failureKind === "authentication") throw agentCliError("EAGENTAUTH", "DeepSeek Harness 未登录或认证不可用，请检查本机 headless profile。");
+    if (failureKind === "rate-limited") throw agentCliError("EAGENTQUOTA", "DeepSeek Harness 当前额度或速率受限，请稍后重试。");
+    if (failureKind === "timeout") throw agentCliError("EAGENTTIMEOUT", "DeepSeek Harness 请求超时，本次任务未完成，请稍后重试或拆分任务。");
+    throw agentCliError("EAGENTCLI", "DeepSeek Harness 任务未完成；未将 CLI 原始日志转发到 Bot。");
+  }
+  const failureKind = classifyDshFailure(result.stdout, result.stderr);
+  if (failureKind === "authentication") throw agentCliError("EAGENTAUTH", "DeepSeek Harness 未登录或认证不可用，请检查本机 headless profile。");
+  if (failureKind === "rate-limited") throw agentCliError("EAGENTQUOTA", "DeepSeek Harness 当前额度或速率受限，请稍后重试。");
+  if (failureKind === "timeout") throw agentCliError("EAGENTTIMEOUT", "DeepSeek Harness 请求超时，本次任务未完成，请稍后重试或拆分任务。");
+  throw agentCliError("EAGENTEMPTY", "DeepSeek Harness 返回了空回复；未将 CLI 原始日志转发到 Bot。");
+}
+
+async function generateWorkBuddyReply(
+  config: WeChatConfig,
+  agent: AgentConfig,
+  codexSandboxMode: CodexSandboxMode,
+  incomingText: string,
+  conversationContext: string,
+  onProgress?: AgentProgressListener,
+  agentPermissionPolicy: AgentPermissionPolicy = "allow-tools",
+  channelName = "微信",
+  petName = DEFAULT_PET_NAME,
+  userName = DEFAULT_USER_NAME,
+): Promise<string> {
+  const prompt = buildReplyPrompt(incomingText, conversationContext, "custom", agentPermissionPolicy, channelName, petName, userName, agent.id, true);
+  const invocation = buildCodeBuddyCliArgs(agent.args, {
+    permissionPolicy: agentPermissionPolicy,
+    sandboxMode: codexSandboxMode,
+    kind: "reply",
+    selectedModelId: agent.selectedModelId,
+    fallbackModelId: agent.model,
+  });
+  onProgress?.("starting", agent.displayName + " 正在启动…");
+
+  let result: { stdout: string; stderr: string } | undefined;
+  let reply = "";
+  try {
+    const target = await resolveAgentCommand(agent.command || "codebuddy");
+    const workingDirectory = resolveCodeBuddyWorkingDirectory({
+      agentWorkingDirectory: agent.workingDirectory,
+      globalWorkspace: config.agentWorkspace,
+    });
+    result = await runAgentCommand(target, invocation.args, {
+      cwd: workingDirectory,
+      timeoutMs: CUSTOM_AGENT_TIMEOUT_MS,
+      maxOutputBytes: CUSTOM_AGENT_MAX_BUFFER,
+      stdinText: prompt,
+      envOverrides: {
+        CODEBUDDY_BRIEF: "0",
+        CODEBUDDY_IS_SANDBOX: "0",
+        CODEBUDDY_CODE_DISABLE_AUTO_MEMORY: "1",
+        CODEBUDDY_DISABLE_AUTO_MEMORY: "1",
+        CODEBUDDY_MEMORY_EXTRACTION_ENABLED: "0",
+        CODEBUDDY_MEMORY_EXTRACTION_DISABLED: "1",
+      },
+    });
+    reply = parseCodeBuddyOutput(result.stdout, invocation.outputFormat);
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+    if (failure.code === "ECODEBUDDYCONFIG") throw error;
+    const failureKind = classifyCodeBuddyFailure(failure.stdout ?? result?.stdout ?? "", failure.stderr ?? result?.stderr ?? "", invocation.outputFormat);
+    if (failureKind === "authentication") throw agentCliError("EAGENTAUTH", "CodeBuddy CLI login required：请先在本机 CodeBuddy CLI 中完成登录，然后重试。");
+    if (failureKind === "rate-limited") throw agentCliError("EAGENTQUOTA", "CodeBuddy CLI 当前额度或速率受限，请稍后重试或检查本机 CLI 账户状态。");
+    if (failureKind === "timeout") throw agentCliError("EAGENTTIMEOUT", "CodeBuddy CLI 请求超时，本次任务未完成，请稍后重试或拆分任务。");
+    if (failure.code === "ECODEBUDDYOUTPUT") throw error;
+    const detail = sanitizeCliErrorDetail(failure.stderr?.trim() || failure.message || String(error));
+    if (failure.code === "ENOENT" || /not recognized|not found|unsupported.*shim/i.test(detail)) {
+      throw new Error("找不到可执行的 CodeBuddy CLI，请检查 codebuddy 安装和 PATH");
+    }
+    throw agentCliError("EAGENTCLI", "CodeBuddy CLI 请求失败；未将 CLI 原始日志转发到 Bot。");
+  }
+
+  if (!reply) {
+    const failureKind = classifyCodeBuddyFailure(result?.stdout ?? "", result?.stderr ?? "", invocation.outputFormat);
+    if (failureKind === "authentication") throw agentCliError("EAGENTAUTH", "CodeBuddy CLI login required：请先在本机 CodeBuddy CLI 中完成登录，然后重试。");
+    if (failureKind === "rate-limited") throw agentCliError("EAGENTQUOTA", "CodeBuddy CLI 当前额度或速率受限，请稍后重试或检查本机 CLI 账户状态。");
+    if (failureKind === "timeout") throw agentCliError("EAGENTTIMEOUT", "CodeBuddy CLI 请求超时，本次任务未完成，请稍后重试或拆分任务。");
+    throw agentCliError("EAGENTEMPTY", "CodeBuddy CLI 返回了空回复。");
+  }
+  onProgress?.("response-ready", "CodeBuddy CLI 已生成回复，正在准备发送…");
+  return reply;
+}
+
+function sanitizeCliErrorDetail(value: string): string {
+  return value
+    .replace(/\r?\n+/g, " ")
+    .replace(/\b(?:bearer|token|api[- ]?key|secret)\s*[:=]?\s*[^\s,;]+/gi, "<redacted>")
+    .replace(/\b(?:sk|rk|pk)-[a-z0-9_-]{8,}\b/gi, "<redacted>")
+    .replace(/[A-Za-z]:\\[^\s"'<>]+/g, "<local-path>")
+    .replace(/\/(?:Users|home|private|var)\/[^\s"'<>]+/gi, "<local-path>")
+    .slice(-800);
 }
 
 function stripCliOutput(output: string): string {
@@ -805,7 +1109,37 @@ function stripHermesTerminalOutput(output: string): string {
     .trim();
 }
 
-function buildReplyPrompt(
+/** Runs a bounded internal extraction prompt through the configured Agent route with tools disabled. */
+export async function generateMemoryExtractionReply(input: {
+  config: WeChatConfig;
+  prompt: string;
+  provider: AgentProvider;
+  agentConfig: AgentConfig;
+  zeroToken: ZeroTokenSettings;
+  codexSandboxMode: CodexSandboxMode;
+  requestId: string;
+  petName?: string;
+  userName?: string;
+}): Promise<string> {
+  return generateReply(
+    input.config,
+    input.prompt.slice(0, 6000),
+    input.provider,
+    "",
+    input.codexSandboxMode,
+    undefined,
+    `memory:${input.requestId.slice(0, 64)}`,
+    input.agentConfig,
+    "chat-only",
+    "memory-extraction",
+    input.petName,
+    input.userName,
+    input.zeroToken,
+    true,
+  );
+}
+
+export function buildReplyPrompt(
   incomingText: string,
   conversationContext: string,
   provider: AgentProvider,
@@ -813,6 +1147,8 @@ function buildReplyPrompt(
   channelName = "微信",
   petName = DEFAULT_PET_NAME,
   userName = DEFAULT_USER_NAME,
+  agentId?: string,
+  includeDisplayContext = false,
 ): string {
   const resolvedPetName = normalizeCallName(petName, DEFAULT_PET_NAME);
   const resolvedUserName = normalizeCallName(userName, DEFAULT_USER_NAME);
@@ -838,9 +1174,10 @@ ${conversationContext}
   const transportInstructions = MEDIA_SEND_INSTRUCTIONS
     .replaceAll("主人", resolvedUserName);
   const capabilityWithCallName = capability.replaceAll("主人", resolvedUserName).replaceAll("企鹅", resolvedPetName);
+  const displayContext = includeDisplayContext ? displayTopologyPromptForRequest(incomingText, channelName, agentId) : "";
   return `${commonReplyInstructions(channelName, resolvedPetName, resolvedUserName)}
 ${transportInstructions}
 ${permission}
-${capabilityWithCallName}${context}
+${capabilityWithCallName}${displayContext ? `\n\n${displayContext}` : ""}${context}
 The ${resolvedUserName}'s new message: ${incomingText}`;
 }

@@ -1,21 +1,29 @@
-# Penguin Desktop Pet
+# Petomoko
 
-Penguin Desktop Pet is an Electron + TypeScript desktop companion with optional local Agent and messaging-channel integrations.
+Petomoko is an Electron + TypeScript desktop companion with optional local Agent and messaging-channel integrations.
 
 ## Current capabilities
 
 - Transparent, frameless, always-on-top desktop pet with sprite/video animation states.
 - Settings window with themes, Agent configuration, and local preferences.
-- Optional Claude Code, Codex app-server, Hermes, and custom-command Agent adapters.
-- Optional WeChat iLink Bot, QQ Bot, and Feishu Bot channels.
+- Project Hub can import local projects, inspect changes and review candidate baselines. The public build starts without the maintainers' development baseline.
+- Optional Claude Code, Codex app-server, DeepSeek Harness, CodeBuddy CLI, Hermes, and custom-command Agent adapters. CodeBuddy CLI is not the separate WorkBuddy desktop application.
+- DeepSeek Harness replies stream `--json` turn/step/tool progress into the pet's task supervision and only return the final answer to the Bot.
+- Independent DeepSeek Harness sessions (Web/terminal) are supervised from the Harness projection cache as worker tasks; only lifecycle and workspace basename are used, and the pet's own bot workspace is excluded.
+- Optional Codex 5-hour usage monitoring per Codex Agent: at the reset time the pet notifies an opted-in task-notification Bot with the task workspace, a short thread reference and a best-effort desktop screenshot; replying `继续` in that Bot conversation resumes the recorded Codex thread. A per-Agent switch can send `继续` automatically instead of waiting for the reply.
+- Optional WeChat iLink Bot, QQ Bot, Feishu Bot, and DingTalk Bot channels.
 - Per-channel status, QR login flows, local conversation history, and encrypted credential storage where supported by the host platform.
 
 The project is still an active preview. Some channels and Agent integrations require external accounts, local CLI installations, or provider-side configuration and are not enabled by default.
 
+## Desktop source
+
+This repository contains the Electron client. It does not bundle a prelaunch catalog, commercial pet packs, the store backend, or the WeChat Mini Program. Without a configured store origin, the online store stays unavailable. Local pet styles and the bundled penguin work independently of the online store.
+
 ## Development
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
@@ -24,6 +32,8 @@ Quality checks and a production renderer/main build:
 ```powershell
 npm run typecheck
 npm run build
+npm run test:agent-onboarding
+npm run release:check
 ```
 
 Start the built application with:
@@ -54,13 +64,11 @@ Artifacts are written to `release/`, which is intentionally ignored by Git. The 
 
 ## Open-source status
 
-The source code is released under the MIT License. See [the open-source readiness plan](docs/plans/OPEN_SOURCE_READINESS_PLAN.md) for the privacy boundary, reproducible packaging, GitHub Release, mirror, and approval plan. The other product and architecture plans are indexed in [docs/plans](docs/plans/README.md).
-
-Security reports should use a private GitHub Security Advisory after the public repository is created; do not put credentials or sensitive reproduction data in public issues. The initial Windows preview is unsigned and is distributed through the eventual GitHub Releases page; no separate download domain is assumed. Local preparation commands do not create a GitHub repository, Release, mirror, or website.
+The [MIT License](LICENSE) covers the source code. See [Releases](https://github.com/501hahaha/PenguinDesktopPet/releases) for published downloads. The source version can be ahead of the latest installer.
 
 ## Artwork and media
 
-The repository includes supplied penguin artwork and animation media. MIT applies to the project code only; redistribution rights and attribution for these assets must be confirmed before the first public release. See `assets/penguin/README.md` for the current asset note.
+Artwork, animations, trademarks and third-party icons have separate rights. Check permissions and attribution before redistributing them. See [the penguin asset note](assets/penguin/README.md).
 
 ## Contributing and security
 

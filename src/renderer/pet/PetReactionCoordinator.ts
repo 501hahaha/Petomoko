@@ -42,6 +42,7 @@ export class PetReactionCoordinator {
     enabled: false,
     agentRuntime: false,
     taskActivity: true,
+    superviseBotAgents: true,
     taskCompletionNotice: true,
     statusLightMotion: "static",
     longTaskReplyEnabled: true,

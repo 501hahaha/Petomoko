@@ -41,7 +41,7 @@ const MAX_CWD_LENGTH = 200;
 const MAX_WORKSPACE_LABEL_LENGTH = 120;
 
 const EXTERNAL_SOURCES = new Set<string>(["codex-notify", "codex-app-server", "claude-hook", "manual-test", "delegation", "event-bridge", "gateway"]);
-const EXTERNAL_LIFECYCLES = new Set<string>(["accepted", "starting", "planning", "progress", "running", "waiting", "completed", "failed", "cancelled", "stopped", "needs-input"]);
+const EXTERNAL_LIFECYCLES = new Set<string>(["accepted", "starting", "planning", "progress", "running", "waiting", "completed", "failed", "cancelled", "canceled", "stopped", "aborted", "timeout", "terminated", "needs-input"]);
 const EXTERNAL_SURFACES = new Set<string>(["desktop", "vscode", "cli", "gateway", "service"]);
 
 function defaultSocketPath(): string {
@@ -174,6 +174,8 @@ export function normalizeAgentExternalEvent(raw: unknown): AgentExternalEventNor
       cwd,
       occurredAt,
       sessionId: boundedReferenceId(record.sessionId) ?? undefined,
+      parentThreadId: boundedReferenceId(record.parentThreadId) ?? undefined,
+      isSubagent: typeof record.isSubagent === "boolean" ? record.isSubagent : undefined,
       turnId: boundedReferenceId(record.turnId) ?? undefined,
       taskId: boundedReferenceId(record.taskId) ?? undefined,
       requestId: boundedReferenceId(record.requestId) ?? undefined,

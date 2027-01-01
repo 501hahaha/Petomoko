@@ -3,12 +3,41 @@ import { createInterface, type Interface } from "node:readline";
 import type { CodexSandboxMode } from "../../settings/types";
 import type { AgentStatus } from "./events";
 import { terminateOwnedChildProcess } from "../processCleanup";
+import { defaultComputerWorkingDirectory } from "./config";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const RESUME_REQUEST_TIMEOUT_MS = 90_000;
 const AGENT_TIMEOUT_MS = 600_000;
+const MAX_TURN_DURATION_MS = 30 * 60_000;
 const WAITING_NOTICE_MS = 15_000;
 
 export type CodexProgressListener = (status: AgentStatus, detail: string) => void;
+
+export interface CodexDynamicToolCall {
+  threadId: string;
+  turnId: string;
+  callId: string;
+  namespace: string | null;
+  tool: string;
+  arguments: unknown;
+}
+
+export interface CodexDynamicToolResponse {
+  contentItems: Array<{ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string }>;
+  success: boolean;
+}
+
+export interface CodexAppServerClientOptions {
+  dynamicTools?: unknown[];
+  dynamicToolHandler?: (call: CodexDynamicToolCall, conversationId: string, turnContext?: unknown) => Promise<CodexDynamicToolResponse>;
+  dynamicToolTurnEnded?: (conversationId: string, turnId: string, turnContext?: unknown) => void;
+  isolateDynamicTools?: boolean;
+  disabledFeatures?: string[];
+  ephemeralThreads?: boolean;
+  processWorkingDirectory?: () => string;
+  /** Reject unsolicited server requests instead of leaving an approval/tool turn waiting. */
+  rejectServerRequests?: boolean;
+}
 
 interface RpcError {
   code?: number;
@@ -17,7 +46,7 @@ interface RpcError {
 }
 
 interface RpcMessage {
-  id?: number;
+  id?: number | string;
   method?: string;
   params?: unknown;
   result?: unknown;
@@ -40,10 +69,12 @@ interface ActiveTurn {
   conversationId: string;
   threadId: string;
   turnId: string;
+  toolContext?: unknown;
   text: string;
   onProgress?: CodexProgressListener;
   settled: boolean;
   inactivityTimer: NodeJS.Timeout;
+  maxDurationTimer: NodeJS.Timeout;
   waitingTimer: NodeJS.Timeout;
   lastActivityAt: number;
   resolve: (text: string) => void;
@@ -98,6 +129,11 @@ export class CodexAppServerClient {
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private stderrTail = "";
   private stopping = false;
+  private dynamicToolHandler?: CodexAppServerClientOptions["dynamicToolHandler"];
+
+  public constructor(private readonly options: CodexAppServerClientOptions = {}) {
+    this.dynamicToolHandler = options.dynamicToolHandler;
+  }
 
   async runTurn(
     conversationId: string,
@@ -105,14 +141,42 @@ export class CodexAppServerClient {
     workspace: string,
     sandbox: CodexSandboxMode,
     onProgress?: CodexProgressListener,
+    toolContext?: unknown,
   ): Promise<string> {
     const previous = this.queues.get(conversationId) ?? Promise.resolve();
     const task = previous
       .catch(() => undefined)
-      .then(() => this.runTurnNow(conversationId, prompt, workspace, sandbox, onProgress));
+      .then(() => this.runTurnNow(conversationId, prompt, workspace, sandbox, onProgress, toolContext));
     const tracked = task.then(() => undefined, () => undefined);
     this.queues.set(conversationId, tracked);
 
+    try {
+      return await task;
+    } finally {
+      if (this.queues.get(conversationId) === tracked) {
+        this.queues.delete(conversationId);
+      }
+    }
+  }
+
+  /**
+   * Resume an existing Codex thread and append one user turn without waiting for
+   * it to finish. The caller must not impose the ordinary chat turn timeouts on
+   * a deliberately long resumed task; task supervision observes its rollout.
+   */
+  async startTurnOnThread(
+    conversationId: string,
+    threadId: string,
+    workspace: string,
+    prompt: string,
+    onProgress?: CodexProgressListener,
+  ): Promise<{ threadId: string; turnId: string }> {
+    const previous = this.queues.get(conversationId) ?? Promise.resolve();
+    const task = previous
+      .catch(() => undefined)
+      .then(() => this.startTurnOnThreadNow(threadId, workspace, prompt, onProgress));
+    const tracked = task.then(() => undefined, () => undefined);
+    this.queues.set(conversationId, tracked);
     try {
       return await task;
     } finally {
@@ -138,12 +202,25 @@ export class CodexAppServerClient {
     await startPromise?.catch(() => undefined);
   }
 
+  public async interruptConversation(conversationId: string): Promise<boolean> {
+    const active = [...this.activeTurns.values()].find((turn) => turn.conversationId === conversationId);
+    if (!active) return false;
+    try {
+      await this.request("turn/interrupt", { threadId: active.threadId, turnId: active.turnId });
+    } catch {
+      // The turn may have completed while the interrupt request was in flight.
+    }
+    this.finishActiveTurn(active, new Error("Codex app-server turn interrupted."));
+    return true;
+  }
+
   private async runTurnNow(
     conversationId: string,
     prompt: string,
     workspace: string,
     sandbox: CodexSandboxMode,
     onProgress?: CodexProgressListener,
+    toolContext?: unknown,
   ): Promise<string> {
     await this.ensureStarted(onProgress);
     const thread = await this.getOrCreateThread(conversationId, workspace, sandbox, onProgress);
@@ -155,13 +232,48 @@ export class CodexAppServerClient {
       });
       const turnId = result.turn?.id;
       if (!turnId) throw new Error("Codex app-server 未返回 turn id");
-      return await this.waitForTurn(conversationId, thread.id, turnId, onProgress);
+      return await this.waitForTurn(conversationId, thread.id, turnId, onProgress, toolContext);
     } catch (error) {
       if (this.threads.get(conversationId)?.id === thread.id) {
         this.threads.delete(conversationId);
       }
       throw error;
     }
+  }
+
+  private async startTurnOnThreadNow(
+    threadId: string,
+    workspace: string,
+    prompt: string,
+    onProgress?: CodexProgressListener,
+  ): Promise<{ threadId: string; turnId: string }> {
+    await this.ensureStarted(onProgress);
+    onProgress?.("starting", "Codex 正在恢复原会话……");
+    // Do not override the resumed thread's sandbox/approval policy. The user
+    // configured that policy when the original Codex session was created; the
+    // pet's bot sandbox mode is not a safe substitute for a coding workspace.
+    const resumed = await this.request<ThreadStartResult>("thread/resume", {
+      threadId,
+      ...(workspace.trim() ? { cwd: workspace } : {}),
+      excludeTurns: false,
+    }, RESUME_REQUEST_TIMEOUT_MS);
+    const resumedThreadId = resumed?.thread?.id;
+    if (resumedThreadId && resumedThreadId !== threadId) {
+      throw new Error("Codex app-server 恢复了不同的会话");
+    }
+
+    const result = await this.request<TurnStartResult>("turn/start", {
+      threadId,
+      input: [{ type: "text", text: prompt }],
+      ...(workspace.trim() ? { cwd: workspace } : {}),
+    }, RESUME_REQUEST_TIMEOUT_MS);
+    const turnId = result.turn?.id;
+    if (!turnId) throw new Error("Codex app-server 未返回 turn id");
+
+    onProgress?.("thinking", "Codex 已恢复会话并开始继续执行……");
+    // Deliberately do not wait for the turn: the resumed task is expected to run
+    // for a long time, and the rollout watcher is the lifecycle authority.
+    return { threadId, turnId };
   }
 
   private async ensureStarted(onProgress?: CodexProgressListener): Promise<void> {
@@ -204,9 +316,10 @@ export class CodexAppServerClient {
     await this.request("initialize", {
       clientInfo: {
         name: "penguin_desktop_pet",
-        title: "Penguin Desktop Pet",
+        title: "Petomoko",
         version: "2.0.0",
       },
+      ...(this.options.dynamicTools ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
     });
     this.send({ method: "initialized", params: {} });
     this.initialized = true;
@@ -214,15 +327,26 @@ export class CodexAppServerClient {
   }
 
   private spawnProcess(): ChildProcess {
+    // Always start the long-lived process from the user's computer scope. An
+    // explicit workspace is applied only to its thread below, so a previous
+    // development request cannot leak its process cwd into ordinary chat.
+    const cwd = this.options.processWorkingDirectory?.() ?? defaultComputerWorkingDirectory();
+    const featureArgs = (this.options.disabledFeatures ?? []).flatMap((feature) => ["--disable", feature]);
+    const isolatedConfigArgs = this.options.isolateDynamicTools ? ["-c", "mcp_servers={}"] : [];
+    const env = this.options.ephemeralThreads ? { ...process.env, PENGUIN_MANAGED_AGENT_TURN: "1" } : process.env;
     if (process.platform === "win32") {
       const commandShell = process.env.ComSpec || "cmd.exe";
-      return spawn(commandShell, ["/d", "/s", "/c", "codex.cmd app-server --stdio"], {
+      return spawn(commandShell, ["/d", "/s", "/c", ["codex.cmd app-server --stdio", ...isolatedConfigArgs, ...featureArgs].join(" ")], {
+        cwd,
+        env,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
     }
 
-    return spawn("codex", ["app-server", "--stdio"], {
+    return spawn("codex", ["app-server", "--stdio", ...isolatedConfigArgs, ...featureArgs], {
+      cwd,
+      env,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -244,6 +368,8 @@ export class CodexAppServerClient {
       approvalPolicy: "never",
       sandbox,
       serviceName: "penguin_desktop_pet",
+      ...(this.options.ephemeralThreads ? { ephemeral: true } : {}),
+      ...(this.options.dynamicTools ? { dynamicTools: this.options.dynamicTools } : {}),
     });
     const threadId = result.thread?.id;
     if (!threadId) throw new Error("Codex app-server 未返回 thread id");
@@ -259,16 +385,19 @@ export class CodexAppServerClient {
     threadId: string,
     turnId: string,
     onProgress?: CodexProgressListener,
+    toolContext?: unknown,
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const active: ActiveTurn = {
         conversationId,
         threadId,
         turnId,
+        toolContext,
         text: "",
         onProgress,
         settled: false,
         inactivityTimer: setTimeout(() => this.handleInactivity(active), AGENT_TIMEOUT_MS),
+        maxDurationTimer: setTimeout(() => this.handleMaxDuration(active), MAX_TURN_DURATION_MS),
         waitingTimer: setInterval(() => this.checkWaiting(active), 5_000),
         lastActivityAt: Date.now(),
         resolve: () => {},
@@ -295,6 +424,15 @@ export class CodexAppServerClient {
     void this.request("turn/interrupt", { threadId: active.threadId, turnId: active.turnId }).catch(() => {});
   }
 
+  private handleMaxDuration(active: ActiveTurn): void {
+    if (active.settled) return;
+    this.finishActiveTurn(
+      active,
+      new Error(`Codex app-server 单次任务超过 ${Math.round(MAX_TURN_DURATION_MS / 60_000)} 分钟上限，已中断本次任务`),
+    );
+    void this.request("turn/interrupt", { threadId: active.threadId, turnId: active.turnId }).catch(() => {});
+  }
+
   private handleLine(line: string): void {
     let message: RpcMessage;
     try {
@@ -303,7 +441,7 @@ export class CodexAppServerClient {
       return;
     }
 
-    if (message.id !== undefined && this.pending.has(message.id)) {
+    if (typeof message.id === "number" && this.pending.has(message.id)) {
       const pending = this.pending.get(message.id)!;
       this.pending.delete(message.id);
       clearTimeout(pending.timer);
@@ -315,7 +453,35 @@ export class CodexAppServerClient {
       return;
     }
 
+    if (message.method && message.id !== undefined && (this.options.dynamicTools || this.options.rejectServerRequests)) {
+      void this.handleServerRequest(message);
+      return;
+    }
+
     if (message.method) this.handleNotification(message.method, (message.params ?? {}) as EventParams);
+  }
+
+  private async handleServerRequest(message: RpcMessage): Promise<void> {
+    const requestId = message.id;
+    if (requestId === undefined) return;
+    if (message.method === "item/tool/call" && this.dynamicToolHandler) {
+      const params = message.params as CodexDynamicToolCall | undefined;
+      const active = params ? this.findActiveTurn({ threadId: params.threadId, turnId: params.turnId }) : undefined;
+      if (!params || !active || typeof params.tool !== "string" || !params.callId) {
+        this.send({ id: requestId, error: { code: -32602, message: "Invalid or inactive dynamic tool call" } });
+        return;
+      }
+      try {
+        const result = await this.dynamicToolHandler(params, active.conversationId, active.toolContext);
+        this.send({ id: requestId, result });
+      } catch {
+        this.send({ id: requestId, result: { contentItems: [{ type: "inputText", text: "Tool request failed." }], success: false } satisfies CodexDynamicToolResponse });
+      }
+      return;
+    }
+
+    // Never auto-approve native command, file-change, or other server requests.
+    this.send({ id: requestId, error: { code: -32601, message: "Server request is not enabled for this client" } });
   }
 
   private handleNotification(method: string, params: EventParams): void {
@@ -396,7 +562,9 @@ export class CodexAppServerClient {
   private finishActiveTurn(active: ActiveTurn, error?: Error, text?: string): void {
     if (active.settled) return;
     active.settled = true;
+    this.options.dynamicToolTurnEnded?.(active.conversationId, active.turnId, active.toolContext);
     clearTimeout(active.inactivityTimer);
+    clearTimeout(active.maxDurationTimer);
     clearInterval(active.waitingTimer);
     this.activeTurns.delete(active.turnId);
     if (error) {
@@ -419,13 +587,13 @@ export class CodexAppServerClient {
     stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  private request<T>(method: string, params: unknown): Promise<T> {
+  private request<T>(method: string, params: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const id = this.nextRequestId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Codex app-server 请求 ${method} 超时`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       try {
         this.send({ method, id, params });

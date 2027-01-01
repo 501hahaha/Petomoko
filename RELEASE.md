@@ -10,12 +10,19 @@ npm run typecheck
 npm run build
 npm run release:check
 npm run package:win
+npm run release:credentials -- --asar release/win-unpacked/resources/app.asar
 npm run release:checksums
 ```
 
 The Windows x64 build produces an NSIS installer and a portable executable in `release/`. The exact artifacts must be inspected before distribution. The initial preview is unsigned; signing and automatic updates are future work and must not be implied by an unsigned preview package.
 
+An online desktop store release sets `PENGUIN_PET_STORE_PUBLIC_ORIGIN` in the build process to the approved desktop buyer HTTPS origin. Leaving it empty keeps the online store unavailable. The installed client ignores development and pilot origins. Validate the public gateway and the secure desktop sign-in endpoints against the exact release environment before shipping.
+
+The credential check reports the file, line and finding type. Use it on the unpacked build and on the `app.asar` extracted from each final executable, or verify that the installer and portable contain the same inspected payload. Separately scan the Git history reachable from the branch and tags selected for publication. Keep signing keys and provider credentials outside the worktree and the release directory.
+
 ## Release integrity
+
+The entire `.agents/` directory, the WeChat Mini Program, and its private store service are maintained in the private development repository. Use a desktop-only public branch or snapshot whose reachable history excludes these paths and the associated build scripts, deployments, and private runbooks. `node scripts/check-public-release.mjs --source-ref <public-ref>` checks that boundary on the exact branch or tag selected for publication. `npm run release:check` also rejects these paths in the candidate worktree. Git source archives honor the `.agents/` export exclusion. Desktop clients may still call the store's documented HTTP APIs.
 
 The release directory is the single artifact source. Upload the exact same files and `SHA256SUMS.txt` to GitHub Releases and any official mirror. A mirror must not rebuild, rename, patch, or replace an artifact. If a mirror differs from the checksum manifest, remove it from the official download page until it is corrected.
 

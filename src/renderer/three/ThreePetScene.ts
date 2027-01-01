@@ -1,7 +1,14 @@
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { PetState } from "../../pet/PetStateMachine";
-import type { PetStyleAssetUrls } from "../../settings/types";
-import type { WindowShapeRect } from "../types";
+import { resolvePetStyleFallbackState, resolvePetStyleVideoUrl } from "../../pet/petStyleRuntime";
+import { PetActionDurationWaiters } from "../../pet/PetActionDurationWaiters";
+import type { Character3DQuality, Character3DStatus, PetStyleAssetUrls } from "../../settings/types";
+import type { PenguinPetApi, WindowShapeRect } from "../types";
+import type { ProtectedPetPlaybackInfo } from "../../settings/types";
+import { CharacterRuntime } from "./CharacterRuntime";
+import { characterRuntimeSignature, DEFAULT_CHARACTER_ASSET_PATH, LEGACY_CHARACTER_RUNTIME_SIGNATURE } from "./characterTypes";
+import type { CharacterLoadSummary, CharacterRuntimeConfig } from "./characterTypes";
 
 export interface PetVisualBounds {
   left: number;
@@ -10,9 +17,18 @@ export interface PetVisualBounds {
   height: number;
 }
 
+export interface CharacterRuntimeStatus {
+  phase: "loading" | "ready" | "fallback";
+  status?: Character3DStatus;
+  summary?: CharacterLoadSummary;
+  message?: string;
+}
+
 export interface ThreePetSceneOptions {
   petStyleAssets?: PetStyleAssetUrls;
   petStyleIsCustom?: boolean;
+  protectedPlayback?: Pick<PenguinPetApi["petStyles"], "protectedStart" | "protectedFrame" | "protectedStop">;
+  characterRuntime?: CharacterRuntimeConfig;
   onTap?: () => void;
   onMoveWindowStart?: () => void;
   onMoveWindow?: () => void;
@@ -22,6 +38,7 @@ export interface ThreePetSceneOptions {
   onContextMenu?: () => void;
   onHoverChange?: (hovered: boolean) => void;
   onVideoWarning?: (message: string) => void;
+  onCharacterRuntimeStatus?: (status: CharacterRuntimeStatus) => void;
 }
 
 interface SpriteFrame {
@@ -67,9 +84,104 @@ const SHAPE_UPDATE_INTERVAL_MS = 400;
 const RENDER_INTERVAL_MS = 1000 / 30;
 const MAX_STABLE_SHAPE_RECTS = 1536;
 const MIN_STABLE_SHAPE_COVERAGE = 0.08;
-const VIDEO_PLANE_ASPECT = 1.62 / 1.377;
-const VIDEO_PLANE_SCALE_X = 1 / VIDEO_PLANE_ASPECT;
+const VIDEO_PLANE_HEIGHT = 1.377;
+const VIDEO_PLANE_ASPECT = 1.62 / VIDEO_PLANE_HEIGHT;
+const MAX_WIDE_VIDEO_ASPECT = 1.85;
+const MAX_EXPANDED_HEIGHT = 1.45;
+const EXPANDED_VIDEO_REFERENCE_SIZE = 512;
+const VIDEO_CANVAS_SIZE = 360;
+const VIDEO_ALPHA_PROBE_GRACE_MS = 200;
 const STATE_TRANSITION_DURATION_MS = 520;
+
+export interface VideoFrameLayout {
+  planeAspect: number;
+  planeHeight: number;
+  drawX: number;
+  drawY: number;
+  drawWidth: number;
+  drawHeight: number;
+}
+
+/**
+ * Map a video into the existing square alpha canvas without cropping or
+ * distorting its content. Wide styles use a bounded wide plane; precompressing
+ * the texture rectangle by that plane ratio is undone by the mesh scale.
+ */
+export function resolveVideoFrameLayout(
+  sourceWidth: number,
+  sourceHeight: number,
+  videoLayout?: PetStyleAssetUrls["videoLayout"],
+): VideoFrameLayout {
+  const width = Number.isFinite(sourceWidth) && sourceWidth > 0 ? sourceWidth : 720;
+  const height = Number.isFinite(sourceHeight) && sourceHeight > 0 ? sourceHeight : 720;
+  if (videoLayout === "expanded") {
+    const widthRatio = width / EXPANDED_VIDEO_REFERENCE_SIZE;
+    const heightRatio = height / EXPANDED_VIDEO_REFERENCE_SIZE;
+    const fit = Math.min(1, MAX_WIDE_VIDEO_ASPECT / widthRatio, MAX_EXPANDED_HEIGHT / heightRatio);
+    const planeAspect = Math.max(1, widthRatio * fit);
+    const planeHeight = Math.max(1, heightRatio * fit);
+    const drawWidth = Math.max(1, Math.round(VIDEO_CANVAS_SIZE * widthRatio * fit / planeAspect));
+    const drawHeight = Math.max(1, Math.round(VIDEO_CANVAS_SIZE * heightRatio * fit / planeHeight));
+    return {
+      planeAspect,
+      planeHeight,
+      drawX: Math.round((VIDEO_CANVAS_SIZE - drawWidth) / 2),
+      drawY: VIDEO_CANVAS_SIZE - drawHeight,
+      drawWidth,
+      drawHeight,
+    };
+  }
+
+  const sourceAspect = width / height;
+  if (videoLayout === "wide") {
+    const planeAspect = Math.min(MAX_WIDE_VIDEO_ASPECT, Math.max(1, sourceAspect));
+    if (sourceAspect <= planeAspect) {
+      const drawWidth = Math.max(1, Math.round(VIDEO_CANVAS_SIZE * sourceAspect / planeAspect));
+      return {
+        planeAspect,
+        planeHeight: 1,
+        drawX: Math.round((VIDEO_CANVAS_SIZE - drawWidth) / 2),
+        drawY: 0,
+        drawWidth,
+        drawHeight: VIDEO_CANVAS_SIZE,
+      };
+    }
+    const drawHeight = Math.max(1, Math.round(VIDEO_CANVAS_SIZE * planeAspect / sourceAspect));
+    return {
+      planeAspect,
+      planeHeight: 1,
+      drawX: 0,
+      drawY: Math.round((VIDEO_CANVAS_SIZE - drawHeight) / 2),
+      drawWidth: VIDEO_CANVAS_SIZE,
+      drawHeight,
+    };
+  }
+
+  const fitScale = Math.min(VIDEO_CANVAS_SIZE / width, VIDEO_CANVAS_SIZE / height);
+  const drawWidth = Math.max(1, Math.round(width * fitScale));
+  const drawHeight = Math.max(1, Math.round(height * fitScale));
+  return {
+    planeAspect: 1,
+    planeHeight: 1,
+    drawX: Math.round((VIDEO_CANVAS_SIZE - drawWidth) / 2),
+    drawY: Math.round((VIDEO_CANVAS_SIZE - drawHeight) / 2),
+    drawWidth,
+    drawHeight,
+  };
+}
+
+function videoPlaneScaleX(planeAspect: number): number {
+  return planeAspect / VIDEO_PLANE_ASPECT;
+}
+
+function isManagedPetStyleVideoUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "penguin-pet:" && url.hostname !== "default-penguin";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 2.5D scene built from the original penguin sprite sheet.
@@ -92,19 +204,41 @@ export class ThreePetScene {
   private readonly onContextMenu?: () => void;
   private readonly onHoverChange?: (hovered: boolean) => void;
   private readonly onVideoWarning?: (message: string) => void;
+  private readonly onCharacterRuntimeStatus?: (status: CharacterRuntimeStatus) => void;
+  private characterRuntime: CharacterRuntime | undefined;
   private renderer: THREE.WebGLRenderer | undefined;
   private scene: THREE.Scene | undefined;
   private camera: THREE.PerspectiveCamera | undefined;
+  private keyLight: THREE.DirectionalLight | undefined;
+  private characterEnvironment: THREE.Texture | undefined;
   private petRoot: THREE.Group | undefined;
   private spriteCard: THREE.Group | undefined;
   private spriteTexture: THREE.Texture | undefined;
   private spriteMaterial: THREE.MeshStandardMaterial | undefined;
   private videoElement: HTMLVideoElement | undefined;
+  private readonly protectedPlayback: ThreePetSceneOptions["protectedPlayback"];
+  private protectedInfo?: ProtectedPetPlaybackInfo;
+  private protectedFrameCanvas?: HTMLCanvasElement;
+  private protectedFramePending = false;
+  private protectedFrameAt = 0;
+  private protectedFailed = false;
+  private videoRequestId = 0;
+  private videoLayoutForRequest: PetStyleAssetUrls["videoLayout"];
+  private requestedVideoState = "idle";
+  private readonly failedVideoUrls = new Set<string>();
+  private readonly pendingDurationWaiters = new PetActionDurationWaiters({
+    set: (callback, delayMs) => window.setTimeout(callback, delayMs),
+    clear: (handle) => window.clearTimeout(handle as number),
+  });
   private videoCanvas: HTMLCanvasElement | undefined;
   private videoContext: CanvasRenderingContext2D | undefined;
   private videoTexture: THREE.CanvasTexture | undefined;
   private spriteMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial> | undefined;
   private transitionMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial> | undefined;
+  private spriteHeightScale = 1;
+  private spriteHeightOffset = 0;
+  private outgoingHeightScale = 1;
+  private outgoingHeightOffset = 0;
   private transitionMaterial: THREE.MeshStandardMaterial | undefined;
   private transitionCanvas: HTMLCanvasElement | undefined;
   private transitionContext: CanvasRenderingContext2D | undefined;
@@ -115,6 +249,8 @@ export class ThreePetScene {
   private usingVideo = false;
   private videoHasAlpha = false;
   private videoAlphaCheckPending = false;
+  private videoAlphaProbeDeadline?: number;
+  private videoAlphaProbeTime?: number;
   private styleAssets: PetStyleAssetUrls;
   private styleAssetSignature = "";
   private styleIsCustom = false;
@@ -137,6 +273,12 @@ export class ThreePetScene {
   private currentPetTilt = 0;
   private currentCardRotationZ = 0;
   private currentCardRotationX = 0;
+  private characterRuntimeActive = false;
+  private characterRuntimeConfig: CharacterRuntimeConfig | undefined;
+  private characterRuntimeRequestSignature = LEGACY_CHARACTER_RUNTIME_SIGNATURE;
+  private characterRuntimeRequestId = 0;
+  private characterQuality: Character3DQuality = "balanced";
+  private renderIntervalMs = RENDER_INTERVAL_MS;
   private pointerDown = false;
   private dragging = false;
   private pointerStartX = 0;
@@ -188,9 +330,8 @@ export class ThreePetScene {
       return;
     }
 
-    const hit = this.updatePointer(event);
-    if (!this.pointerDown || !this.dragging) this.setHovered(hit);
     if (!this.pointerDown) {
+      this.setHovered(this.updatePointer(event));
       return;
     }
 
@@ -214,17 +355,18 @@ export class ThreePetScene {
     event.stopPropagation();
   };
   private readonly handleContextMenu = (event: MouseEvent): void => {
-    if (!this.updatePointer(event as PointerEvent)) return;
+    if (!this.updatePointer(event)) return;
     event.preventDefault();
     event.stopPropagation();
     this.onContextMenu?.();
   };
   private readonly handlePointerUp = (event: PointerEvent): void => {
-    if (this.pointerDown && !this.dragging && this.hovered) this.onTap?.();
+    const hit = this.updatePointer(event);
+    if (this.pointerDown && !this.dragging && hit) this.onTap?.();
     if (this.pointerDown && this.dragging && this.moveWindowDrag) this.onMoveWindowEnd?.();
     this.pointerDown = false;
     this.dragging = false;
-    this.setHovered(false);
+    this.setHovered(hit);
     if (this.canvas.hasPointerCapture(event.pointerId)) {
       this.canvas.releasePointerCapture(event.pointerId);
     }
@@ -232,6 +374,7 @@ export class ThreePetScene {
     event.stopPropagation();
   };
   private readonly handlePointerCancel = (event: PointerEvent): void => {
+    if (!this.pointerDown) return;
     if (this.pointerDown && this.dragging && this.moveWindowDrag) this.onMoveWindowEnd?.();
     this.pointerDown = false;
     this.dragging = false;
@@ -257,6 +400,7 @@ export class ThreePetScene {
 
   constructor(canvas: HTMLCanvasElement, options: ThreePetSceneOptions = {}) {
     this.canvas = canvas;
+    this.protectedPlayback = options.protectedPlayback;
     this.onTap = options.onTap;
     this.onMoveWindowStart = options.onMoveWindowStart;
     this.onMoveWindow = options.onMoveWindow;
@@ -266,6 +410,7 @@ export class ThreePetScene {
     this.onContextMenu = options.onContextMenu;
     this.onHoverChange = options.onHoverChange;
     this.onVideoWarning = options.onVideoWarning;
+    this.onCharacterRuntimeStatus = options.onCharacterRuntimeStatus;
     this.styleAssets = options.petStyleAssets ?? DEFAULT_PET_STYLE_ASSETS;
     this.styleIsCustom = options.petStyleIsCustom === true;
     this.styleAssetSignature = JSON.stringify(this.styleAssets);
@@ -274,7 +419,7 @@ export class ThreePetScene {
       const renderer = new THREE.WebGLRenderer({
         canvas,
         alpha: true,
-        antialias: false,
+        antialias: true,
         powerPreference: "low-power",
       });
       renderer.setClearColor(0x000000, 0);
@@ -290,6 +435,7 @@ export class ThreePetScene {
 
       this.addLights();
       this.buildSpritePet();
+      if (options.characterRuntime) this.setCharacterRuntimeMode(true, options.characterRuntime);
       this.resize();
       this.bindEvents();
       this.start();
@@ -306,6 +452,12 @@ export class ThreePetScene {
 
   setState(state: string): void {
     if (this.state !== state) {
+      if (this.characterRuntimeActive) {
+        this.state = state;
+        this.characterRuntime?.setState(state, resolvePetStyleFallbackState(state, this.styleAssets.cycleStates));
+        this.shapeDirty = true;
+        return;
+      }
       const transitionCaptured = this.captureTransitionFrame();
       const waitForVideoFrame = transitionCaptured && this.usingVideo;
       this.state = state;
@@ -318,18 +470,123 @@ export class ThreePetScene {
     }
   }
 
+  setCharacterRuntimeMode(requested: boolean, config?: CharacterRuntimeConfig, forceReload = false): boolean {
+    const assetUrl = config?.assetUrl?.trim() ?? "";
+    const signature = characterRuntimeSignature(requested, assetUrl, config?.error ?? "");
+    if (!forceReload && signature === this.characterRuntimeRequestSignature) {
+      this.characterRuntimeConfig = config;
+      if (requested && config) this.updateCharacterRuntimeConfig(config);
+      return false;
+    }
+
+    this.characterRuntimeRequestSignature = signature;
+    this.characterRuntimeRequestId += 1;
+    this.characterRuntimeActive = false;
+    this.characterRuntimeConfig = config;
+    const previousRuntime = this.characterRuntime;
+    this.characterRuntime = undefined;
+    previousRuntime?.dispose();
+    if (previousRuntime && this.petRoot) this.petRoot.remove(previousRuntime.root);
+
+    if (this.spriteCard) this.spriteCard.visible = true;
+    this.disableCharacterLighting();
+    this.lastShapeSignature = "";
+    this.lastVisualBoundsSignature = "";
+    this.shapeDirty = true;
+    this.frameElapsed = 0;
+    this.frameIndex = 0;
+    this.transitionActive = false;
+    this.transitionAwaitingVideoFrame = false;
+
+    if (!requested) {
+      this.restoreLegacyVisual();
+      return true;
+    }
+
+    if (!this.renderer || !this.scene || !this.petRoot || !this.spriteCard) {
+      this.onCharacterRuntimeStatus?.({
+        phase: "fallback",
+        status: "renderer-error",
+        message: "实时 3D 角色加载失败：当前设备无法创建 WebGL 渲染器，已使用经典动画。",
+      });
+      return true;
+    }
+
+    if (config?.error) {
+      this.restoreLegacyVisual();
+      this.onCharacterRuntimeStatus?.({
+        phase: "fallback",
+        status: config.status ?? "load-error",
+        message: `实时 3D 角色加载失败：${config.error}，已使用经典动画。`,
+      });
+      return true;
+    }
+
+    if (!assetUrl) {
+      this.restoreLegacyVisual();
+      this.onCharacterRuntimeStatus?.({
+        phase: "fallback",
+        status: config?.status ?? "missing",
+        message: `实时 3D 角色加载失败：缺少 ${DEFAULT_CHARACTER_ASSET_PATH}，已使用经典动画。`,
+      });
+      return true;
+    }
+
+    const runtime = new CharacterRuntime();
+    const requestId = this.characterRuntimeRequestId;
+    this.characterRuntime = runtime;
+    this.petRoot.add(runtime.root);
+    this.onCharacterRuntimeStatus?.({ phase: "loading", status: "loading" });
+    void this.loadCharacterRuntime(runtime, config!, requestId);
+    return true;
+  }
+
+  updateCharacterRuntimeConfig(config: CharacterRuntimeConfig): void {
+    this.characterRuntimeConfig = config;
+    this.characterRuntime?.updateConfig(config);
+    if (config.quality && config.quality !== this.characterQuality) {
+      this.applyCharacterQuality(config.quality);
+    }
+  }
+
+  reloadCharacterRuntime(config?: CharacterRuntimeConfig): boolean {
+    return this.setCharacterRuntimeMode(true, config ?? this.characterRuntimeConfig ?? {
+      assetUrl: "",
+      status: "missing",
+      error: "未配置 3D 角色",
+    }, true);
+  }
+
   setPetStyleAssets(assets: PetStyleAssetUrls, isCustom: boolean): void {
     const signature = JSON.stringify(assets);
     if (signature === this.styleAssetSignature && isCustom === this.styleIsCustom) return;
 
     const transitionCaptured = this.captureTransitionFrame();
     const waitForVideoFrame = transitionCaptured && Boolean(this.videoElement);
+    this.finishPendingDurationWaiters(undefined);
     this.styleAssets = assets;
     this.styleAssetSignature = signature;
     this.styleIsCustom = isCustom;
-    this.prepareVideo(this.state);
+    this.protectedFailed = false;
+    this.failedVideoUrls.clear();
+    if (this.characterRuntimeActive) {
+      this.characterRuntime?.setState(this.state, resolvePetStyleFallbackState(this.state, assets.cycleStates));
+    } else {
+      this.prepareVideo(this.state);
+    }
     this.transitionAwaitingVideoFrame = waitForVideoFrame;
     this.shapeDirty = true;
+  }
+
+  getCurrentActionDurationMs(state = this.state): number | Promise<number | undefined> | undefined {
+    if (state !== this.state) return undefined;
+    const fallbackState = resolvePetStyleFallbackState(state, this.styleAssets.cycleStates);
+    if (this.characterRuntimeActive) return this.characterRuntime?.getStateAnimationDurationMs(state, fallbackState);
+    if (this.protectedInfo && this.lastVideoTime >= 0) return this.protectedInfo.durationMs;
+    const video = this.videoElement;
+    if (this.usingVideo && this.lastVideoTime >= 0 && video && Number.isFinite(video.duration) && video.duration > 0) return video.duration * 1000;
+    if (!video || this.requestedVideoState !== this.state) return undefined;
+    return this.pendingDurationWaiters.wait(15_000);
   }
 
   resize(): void {
@@ -354,9 +611,19 @@ export class ThreePetScene {
     this.canvas.removeEventListener("pointermove", this.handlePointerMove);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
     this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.removeEventListener("lostpointercapture", this.handlePointerCancel);
     this.canvas.removeEventListener("pointerleave", this.handlePointerLeave);
     if (this.pointerDown && this.dragging && this.moveWindowDrag) this.onMoveWindowEnd?.();
     this.setHovered(false);
+    this.finishPendingDurationWaiters(undefined);
+    this.videoRequestId += 1;
+
+    this.characterRuntime?.dispose();
+    this.characterRuntime = undefined;
+    this.characterRuntimeActive = false;
+    if (this.scene) this.scene.environment = null;
+    this.characterEnvironment?.dispose();
+    this.characterEnvironment = undefined;
 
     this.scene?.traverse((object) => {
       if (!(object instanceof THREE.Mesh)) return;
@@ -364,13 +631,7 @@ export class ThreePetScene {
       const materials = Array.isArray(object.material) ? object.material : [object.material];
       materials.forEach((material) => material.dispose());
     });
-    if (this.videoElement) {
-      this.videoElement.pause();
-      this.videoElement.removeAttribute("src");
-      this.videoElement.load();
-      this.videoElement.remove();
-    }
-    this.videoTexture?.dispose();
+    this.disposeLegacyVideo();
     this.spriteTexture?.dispose();
     this.renderer?.dispose();
   }
@@ -390,6 +651,9 @@ export class ThreePetScene {
     key.shadow.camera.right = 3;
     key.shadow.camera.top = 3;
     key.shadow.camera.bottom = -2;
+    key.shadow.bias = -0.0005;
+    key.shadow.normalBias = 0.03;
+    this.keyLight = key;
     this.scene.add(key);
 
     const fill = new THREE.DirectionalLight(0x9fc7ff, 1.05);
@@ -419,7 +683,7 @@ export class ThreePetScene {
     });
     this.spriteMaterial = material;
 
-    const spriteMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.62, 1.377), material);
+    const spriteMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.62, VIDEO_PLANE_HEIGHT), material);
     spriteMesh.castShadow = false;
     this.spriteMesh = spriteMesh;
     card.add(spriteMesh);
@@ -436,7 +700,7 @@ export class ThreePetScene {
     });
     this.transitionMaterial = transitionMaterial;
 
-    const transitionMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.62, 1.377), transitionMaterial);
+    const transitionMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.62, VIDEO_PLANE_HEIGHT), transitionMaterial);
     transitionMesh.visible = false;
     transitionMesh.renderOrder = 1;
     this.transitionMesh = transitionMesh;
@@ -471,12 +735,123 @@ export class ThreePetScene {
     this.setFrame(0);
   }
 
+  private async loadCharacterRuntime(runtime: CharacterRuntime, config: CharacterRuntimeConfig, requestId: number): Promise<void> {
+    try {
+      const summary = await runtime.load(config);
+      if (
+        this.characterRuntime !== runtime
+        || this.characterRuntimeRequestId !== requestId
+        || !this.renderer
+        || !this.scene
+        || !this.spriteCard
+      ) {
+        runtime.dispose();
+        this.petRoot?.remove(runtime.root);
+        return;
+      }
+      this.enableCharacterLighting();
+      this.characterRuntimeActive = true;
+      this.spriteCard.visible = false;
+      this.disposeLegacyVideo();
+      runtime.setState(this.state, resolvePetStyleFallbackState(this.state, this.styleAssets.cycleStates));
+      this.shapeDirty = true;
+      this.onCharacterRuntimeStatus?.({ phase: "ready", status: "loaded", summary });
+    } catch (error) {
+      if (this.characterRuntime !== runtime || this.characterRuntimeRequestId !== requestId) {
+        runtime.dispose();
+        this.petRoot?.remove(runtime.root);
+        return;
+      }
+      this.characterRuntimeActive = false;
+      this.characterRuntime = undefined;
+      runtime.root.visible = false;
+      runtime.dispose();
+      this.petRoot?.remove(runtime.root);
+      if (this.spriteCard) this.spriteCard.visible = true;
+      this.disableCharacterLighting();
+      this.restoreLegacyVisual();
+      this.shapeDirty = true;
+      console.warn("Unable to load realtime character; using the Legacy 2.5D pet instead.", error);
+      this.onCharacterRuntimeStatus?.({
+        phase: "fallback",
+        status: "load-error",
+        message: "实时 3D 角色加载失败，已使用经典动画。",
+      });
+    }
+  }
+
+  private enableCharacterLighting(): void {
+    if (!this.renderer || !this.scene) return;
+
+    this.applyCharacterQuality(this.characterRuntimeConfig?.quality ?? "balanced");
+    this.renderer.shadowMap.enabled = this.characterQuality !== "power-saving";
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    if (this.keyLight) {
+      this.keyLight.castShadow = this.characterQuality !== "power-saving";
+      this.keyLight.shadow.needsUpdate = true;
+    }
+    if (this.characterEnvironment) return;
+
+    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    const environment = new RoomEnvironment();
+    this.characterEnvironment = pmremGenerator.fromScene(environment).texture;
+    this.scene.environment = this.characterEnvironment;
+    environment.dispose();
+    pmremGenerator.dispose();
+  }
+
+  private disableCharacterLighting(): void {
+    if (this.scene) this.scene.environment = null;
+    this.characterEnvironment?.dispose();
+    this.characterEnvironment = undefined;
+    if (this.renderer) {
+      this.renderer.shadowMap.enabled = false;
+      this.renderer.toneMapping = THREE.NoToneMapping;
+      this.renderer.toneMappingExposure = 1;
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+      this.renderIntervalMs = RENDER_INTERVAL_MS;
+      this.resize();
+    }
+    if (this.keyLight) {
+      this.keyLight.castShadow = false;
+      this.keyLight.intensity = 2.4;
+    }
+  }
+
+  private applyCharacterQuality(quality: Character3DQuality): void {
+    const profile = quality === "power-saving"
+      ? { maxDpr: 1, interval: 1000 / 30, keyIntensity: 1.8 }
+      : quality === "high"
+        ? { maxDpr: 2, interval: 1000 / 60, keyIntensity: 2.4 }
+        : { maxDpr: 1.5, interval: 1000 / 45, keyIntensity: 2.2 };
+    this.characterQuality = quality;
+    this.renderIntervalMs = profile.interval;
+    if (this.renderer) {
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, profile.maxDpr));
+      this.resize();
+      if (this.characterRuntimeActive) this.renderer.shadowMap.enabled = quality !== "power-saving";
+    }
+    if (this.keyLight) {
+      this.keyLight.intensity = profile.keyIntensity;
+      if (this.characterRuntimeActive) this.keyLight.castShadow = quality !== "power-saving";
+    }
+  }
+
+  private restoreLegacyVisual(): void {
+    if (this.spriteCard) this.spriteCard.visible = true;
+    if (!this.videoElement) this.setupVideo();
+    this.prepareVideo(this.state);
+    this.setFrame(0);
+  }
+
   private setupVideo(): void {
     if (!this.spriteMaterial) return;
 
     const canvas = document.createElement("canvas");
-    canvas.width = 360;
-    canvas.height = 360;
+    canvas.width = VIDEO_CANVAS_SIZE;
+    canvas.height = VIDEO_CANVAS_SIZE;
     this.videoCanvas = canvas;
     this.videoContext = canvas.getContext("2d", { willReadFrequently: true }) ?? undefined;
 
@@ -511,65 +886,245 @@ export class ThreePetScene {
     video.preload = "auto";
     video.setAttribute("aria-hidden", "true");
     video.style.display = "none";
-    video.addEventListener("loadeddata", () => {
+    this.videoElement = video;
+    document.body.appendChild(video);
+    this.prepareVideo(this.state);
+
+  }
+
+  private disposeLegacyVideo(): void {
+    this.videoRequestId += 1;
+    this.stopProtectedVideo();
+    this.pendingDurationWaiters.finishAll(undefined);
+    if (this.videoElement) {
+      this.videoElement.onloadeddata = null;
+      this.videoElement.onerror = null;
+      this.videoElement.pause();
+      this.videoElement.removeAttribute("src");
+      this.videoElement.load();
+      this.videoElement.remove();
+    }
+    this.videoElement = undefined;
+    this.videoCanvas = undefined;
+    this.videoContext = undefined;
+    this.transitionCanvas = undefined;
+    this.transitionContext = undefined;
+    this.videoTexture?.dispose();
+    this.videoTexture = undefined;
+    this.transitionTexture?.dispose();
+    this.transitionTexture = undefined;
+    if (this.transitionMaterial) {
+      this.transitionMaterial.map = null;
+      this.transitionMaterial.needsUpdate = true;
+    }
+    if (this.spriteMaterial) {
+      this.spriteMaterial.map = this.spriteTexture ?? null;
+      this.spriteMaterial.opacity = 1;
+      this.spriteMaterial.needsUpdate = true;
+    }
+    this.transitionActive = false;
+    this.transitionAwaitingVideoFrame = false;
+    this.setSpritePlane(1, 1);
+    if (this.transitionMesh) {
+      this.transitionMesh.scale.set(1, 1, 1);
+      this.transitionMesh.position.y = 0;
+      this.transitionMesh.visible = false;
+    }
+    this.usingVideo = false;
+    this.videoHasAlpha = false;
+    this.videoLayoutForRequest = undefined;
+    this.videoAlphaCheckPending = false;
+    this.lastVideoTime = -1;
+  }
+
+  private prepareVideo(state: string, retryOnDecodeError = true): void {
+    if (!this.videoElement) return;
+    if (this.requestedVideoState !== state) this.finishPendingDurationWaiters(undefined);
+    this.requestedVideoState = state;
+    const requestId = ++this.videoRequestId;
+    this.stopProtectedVideo();
+    if (requestId > 1) {
+      const previousVideo = this.videoElement;
+      previousVideo.onloadedmetadata = null;
+      previousVideo.onloadeddata = null;
+      previousVideo.onerror = null;
+      previousVideo.pause();
+      previousVideo.removeAttribute("src");
+      previousVideo.load();
+      previousVideo.remove();
+      const nextVideo = document.createElement("video");
+      nextVideo.muted = true;
+      nextVideo.loop = true;
+      nextVideo.playsInline = true;
+      nextVideo.preload = "auto";
+      nextVideo.setAttribute("aria-hidden", "true");
+      nextVideo.style.display = "none";
+      this.videoElement = nextVideo;
+      document.body.appendChild(nextVideo);
+    }
+    const video = this.videoElement;
+    if (this.styleAssets.protectedStyleId && this.protectedPlayback && !this.protectedFailed) {
+      this.prepareProtectedVideo(this.styleAssets.protectedStyleId, state, requestId);
+      return;
+    }
+    const videoUrl = resolvePetStyleVideoUrl(
+      state,
+      this.styleAssets.cycleStates,
+      this.styleAssets.assets,
+      this.failedVideoUrls,
+      (fallbackState) => new URL(`../../../video/alpha-webm/${ALPHA_VIDEO_FILES[fallbackState as PetState] ?? ALPHA_VIDEO_FILES.idle}`, import.meta.url).href,
+    );
+    this.videoLayoutForRequest = isManagedPetStyleVideoUrl(videoUrl) ? this.styleAssets.videoLayout : undefined;
+    this.usingVideo = false;
+    this.videoHasAlpha = false;
+    this.videoAlphaCheckPending = true;
+    this.videoAlphaProbeDeadline = undefined;
+    this.videoAlphaProbeTime = undefined;
+    this.lastVideoTime = -1;
+    this.shapeDirty = true;
+    const isCurrentRequest = (): boolean => requestId === this.videoRequestId && video === this.videoElement;
+    video.onloadedmetadata = () => {
+      if (!isCurrentRequest()) return;
+    };
+    video.onloadeddata = () => {
+      if (!isCurrentRequest()) return;
+      const layout = resolveVideoFrameLayout(video.videoWidth, video.videoHeight, this.videoLayoutForRequest);
       this.usingVideo = true;
       this.videoAlphaCheckPending = true;
       this.lastVideoTime = -1;
       this.shapeDirty = true;
-      // Every action is presented on the same square card. Keep the card
-      // square, but let the frame renderer fit the source by its longest edge
-      // so wide/tall custom artwork stays complete instead of being cropped.
-      if (this.spriteMesh) this.spriteMesh.scale.x = VIDEO_PLANE_SCALE_X;
-      if (this.transitionMesh) this.transitionMesh.scale.x = VIDEO_PLANE_SCALE_X;
+      this.setSpritePlane(videoPlaneScaleX(layout.planeAspect), layout.planeHeight);
       this.spriteMaterial!.map = this.videoTexture ?? null;
       this.spriteMaterial!.needsUpdate = true;
-    });
-    video.addEventListener("error", () => {
-      console.warn("Video action unavailable; using the original sprite sheet instead.", video.src);
-      if (this.styleIsCustom) {
-        this.onVideoWarning?.("当前宠物状态视频无法播放，已回退默认企鹅。请确认文件是 WebM Alpha 视频。");
-        this.styleIsCustom = false;
-        this.styleAssets = DEFAULT_PET_STYLE_ASSETS;
-        this.prepareVideo(this.state);
+    };
+    video.onerror = () => {
+      if (!isCurrentRequest()) return;
+      const code = video.error?.code;
+      if (retryOnDecodeError && (code === MediaError.MEDIA_ERR_NETWORK || code === MediaError.MEDIA_ERR_DECODE)) {
+        this.prepareVideo(state, false);
         return;
       }
-      this.usingVideo = false;
-      this.videoHasAlpha = false;
-      this.transitionAwaitingVideoFrame = false;
-      this.shapeDirty = true;
-      if (this.spriteMesh) this.spriteMesh.scale.x = 1;
-      if (this.transitionMesh) this.transitionMesh.scale.x = 1;
-      this.spriteMaterial!.map = this.spriteTexture ?? null;
-      this.spriteMaterial!.needsUpdate = true;
+      this.handleVideoFailure(requestId, videoUrl, "当前动作无法播放，已切换到备用动作。");
+    };
+    video.src = videoUrl;
+    video.load();
+    void video.play().catch(() => {
+      if (requestId !== this.videoRequestId) return;
+      // Muted autoplay can be rejected until user interaction; keep the state
+      // and source so the next gesture can start the same action.
     });
-    this.videoElement = video;
-    document.body.appendChild(video);
+  }
+
+  private stopProtectedVideo(): void {
+    if (this.protectedInfo) this.protectedPlayback?.protectedStop(this.protectedInfo.id);
+    this.protectedInfo = undefined;
+    this.protectedFramePending = false;
+  }
+
+  private failProtectedVideo(requestId: number): void {
+    if (this.videoRequestId !== requestId) return;
+    this.protectedFailed = true;
+    this.onVideoWarning?.("已购风格暂时无法播放，已切换到默认动作。请在商店恢复购买。");
     this.prepareVideo(this.state);
   }
 
-  private prepareVideo(state: string): void {
-    if (!this.videoElement) return;
-    const runtimeState = this.styleAssets.cycleStates.find((item) => item.id === state);
-    const fallbackState = runtimeState?.fallbackState ?? "idle";
-    const videoUrl = this.styleAssets.assets[state]
-      || this.styleAssets.assets[fallbackState]
-      || new URL(`../../../video/alpha-webm/${ALPHA_VIDEO_FILES[fallbackState]}`, import.meta.url).href;
+  private prepareProtectedVideo(styleId: string, state: string, requestId: number): void {
     this.usingVideo = false;
     this.videoHasAlpha = false;
     this.videoAlphaCheckPending = true;
+    this.videoAlphaProbeDeadline = undefined;
+    this.videoAlphaProbeTime = undefined;
     this.lastVideoTime = -1;
+    this.videoLayoutForRequest = this.styleAssets.videoLayout;
     this.shapeDirty = true;
-    if (this.spriteMesh) this.spriteMesh.scale.x = VIDEO_PLANE_SCALE_X;
-    if (this.transitionMesh) this.transitionMesh.scale.x = VIDEO_PLANE_SCALE_X;
-    this.videoElement.src = videoUrl;
-    this.videoElement.load();
-    void this.videoElement.play().catch(() => {
-      // Muted autoplay is normally allowed; the first render will retry when
-      // the user interacts with the pet if the platform blocks it initially.
+    void this.protectedPlayback!.protectedStart(styleId, state).then((info) => {
+      if (requestId !== this.videoRequestId) {
+        if (info) this.protectedPlayback?.protectedStop(info.id);
+        return;
+      }
+      if (!info || !this.spriteMaterial) return this.failProtectedVideo(requestId);
+      this.protectedInfo = info;
+      this.protectedFrameAt = performance.now();
+      this.usingVideo = true;
+      const layout = resolveVideoFrameLayout(info.sourceWidth, info.sourceHeight, this.videoLayoutForRequest);
+      this.setSpritePlane(videoPlaneScaleX(layout.planeAspect), layout.planeHeight);
+      this.spriteMaterial.map = this.videoTexture ?? null;
+      this.spriteMaterial.needsUpdate = true;
+    }).catch(() => this.failProtectedVideo(requestId));
+  }
+
+  private updateProtectedVideoFrame(info: ProtectedPetPlaybackInfo): void {
+    if (this.protectedFramePending) return;
+    const requestId = this.videoRequestId;
+    this.protectedFramePending = true;
+    void this.protectedPlayback!.protectedFrame(info.id).then((frame) => {
+      if (requestId !== this.videoRequestId || this.protectedInfo !== info) return;
+      if (!frame) {
+        if (performance.now() - this.protectedFrameAt > 2500) this.failProtectedVideo(requestId);
+        return;
+      }
+      if (frame.rgba.length !== info.width * info.height * 4) return this.failProtectedVideo(requestId);
+      this.protectedFrameAt = performance.now();
+      const canvas = this.protectedFrameCanvas ??= document.createElement("canvas");
+      if (canvas.width !== info.width) canvas.width = info.width;
+      if (canvas.height !== info.height) canvas.height = info.height;
+      const context = canvas.getContext("2d");
+      if (!context) return this.failProtectedVideo(requestId);
+      context.putImageData(new ImageData(new Uint8ClampedArray(frame.rgba), info.width, info.height), 0, 0);
+      this.paintVideoFrame(canvas, info.sourceWidth, info.sourceHeight, frame.time, info.durationMs);
+    }).catch(() => this.failProtectedVideo(requestId)).finally(() => {
+      if (requestId === this.videoRequestId) this.protectedFramePending = false;
     });
   }
 
+  private finishPendingDurationWaiters(durationMs: number | undefined): void {
+    this.pendingDurationWaiters.finishAll(durationMs);
+  }
+
+  private handleVideoFailure(requestId: number, videoUrl: string, warning: string): void {
+    if (requestId !== this.videoRequestId) return;
+    this.failedVideoUrls.add(videoUrl);
+    const fallbackUrl = resolvePetStyleVideoUrl(
+      this.state,
+      this.styleAssets.cycleStates,
+      this.styleAssets.assets,
+      this.failedVideoUrls,
+      (fallbackState) => new URL(`../../../video/alpha-webm/${ALPHA_VIDEO_FILES[fallbackState as PetState] ?? ALPHA_VIDEO_FILES.idle}`, import.meta.url).href,
+    );
+    if (fallbackUrl !== videoUrl) {
+      this.onVideoWarning?.(warning);
+      this.prepareVideo(this.state);
+      return;
+    }
+    this.finishPendingDurationWaiters(undefined);
+    this.usingVideo = false;
+    this.videoHasAlpha = false;
+    this.videoLayoutForRequest = undefined;
+    this.transitionAwaitingVideoFrame = false;
+    this.shapeDirty = true;
+    this.setSpritePlane(1, 1);
+    if (this.transitionMesh && !this.transitionActive) this.transitionMesh.scale.x = 1;
+    this.spriteMaterial!.map = this.spriteTexture ?? null;
+    this.spriteMaterial!.needsUpdate = true;
+  }
+
+  private setSpritePlane(widthScale: number, heightScale: number): void {
+    this.spriteHeightScale = heightScale;
+    // Raising the center by half the added height keeps the bottom edge fixed.
+    this.spriteHeightOffset = VIDEO_PLANE_HEIGHT * (heightScale - 1) / 2;
+    if (this.spriteMesh) this.spriteMesh.scale.x = widthScale;
+    this.setSpriteVerticalPose(this.transitionActive ? 0.96 : 1, this.transitionActive ? -0.012 : 0);
+  }
+
+  private setSpriteVerticalPose(scale: number, offset: number): void {
+    if (!this.spriteMesh) return;
+    this.spriteMesh.scale.y = this.spriteHeightScale * scale;
+    this.spriteMesh.position.y = this.spriteHeightOffset + offset;
+  }
+
   private captureTransitionFrame(): boolean {
+    if (this.transitionActive && this.transitionAwaitingVideoFrame) return true;
+
     const context = this.transitionContext;
     const texture = this.transitionTexture;
     const material = this.transitionMaterial;
@@ -587,13 +1142,17 @@ export class ThreePetScene {
       return false;
     }
 
+    // Keep the outgoing frame at the exact geometry used to render it while
+    // the incoming video loads with its own layout.
+    mesh.scale.x = this.spriteMesh?.scale.x ?? mesh.scale.x;
+    this.outgoingHeightScale = this.spriteMesh?.scale.y ?? 1;
+    this.outgoingHeightOffset = this.spriteMesh?.position.y ?? 0;
     texture.needsUpdate = true;
     material.opacity = 1;
     this.spriteMaterial!.opacity = 0;
-    this.spriteMesh!.scale.y = 0.96;
-    this.spriteMesh!.position.y = -0.012;
-    mesh.scale.y = 1.018;
-    mesh.position.y = 0.012;
+    this.setSpriteVerticalPose(0.96, -0.012);
+    mesh.scale.y = this.outgoingHeightScale * 1.018;
+    mesh.position.y = this.outgoingHeightOffset + 0.012;
     mesh.visible = true;
     this.transitionActive = true;
     this.transitionElapsed = 0;
@@ -610,62 +1169,68 @@ export class ThreePetScene {
     const eased = 0.5 - Math.cos(progress * Math.PI) * 0.5;
     this.transitionMaterial.opacity = 1 - eased;
     this.spriteMaterial!.opacity = eased;
-    this.spriteMesh!.scale.y = 0.96 + eased * 0.04;
-    this.spriteMesh!.position.y = -0.012 * (1 - eased);
-    this.transitionMesh.scale.y = 1 + (1 - eased) * 0.018;
-    this.transitionMesh.position.y = 0.012 * (1 - eased);
+    this.setSpriteVerticalPose(0.96 + eased * 0.04, -0.012 * (1 - eased));
+    this.transitionMesh.scale.y = this.outgoingHeightScale * (1 + (1 - eased) * 0.018);
+    this.transitionMesh.position.y = this.outgoingHeightOffset + 0.012 * (1 - eased);
     if (progress >= 1) {
       this.transitionActive = false;
       this.transitionMesh.visible = false;
       this.transitionMaterial.opacity = 0;
       this.spriteMaterial!.opacity = 1;
-      this.spriteMesh!.scale.y = 1;
-      this.spriteMesh!.position.y = 0;
+      this.setSpriteVerticalPose(1, 0);
+      this.transitionMesh.scale.x = this.spriteMesh!.scale.x;
       this.transitionMesh.scale.y = 1;
       this.transitionMesh.position.y = 0;
     }
   }
 
   private updateVideoFrame(): void {
+    if (this.protectedInfo) {
+      this.updateProtectedVideoFrame(this.protectedInfo);
+      return;
+    }
     const video = this.videoElement;
+    if (!this.usingVideo || !video || video.readyState < 2 || video.currentTime === this.lastVideoTime) return;
+    this.paintVideoFrame(video, video.videoWidth || 720, video.videoHeight || 720, video.currentTime, video.duration * 1000);
+  }
+
+  private paintVideoFrame(source: HTMLVideoElement | HTMLCanvasElement, sourceWidth: number, sourceHeight: number, time: number, durationMs: number): void {
     const canvas = this.videoCanvas;
     const context = this.videoContext;
     const texture = this.videoTexture;
-    if (!this.usingVideo || !video || !canvas || !context || !texture || video.readyState < 2) return;
-    if (video.currentTime === this.lastVideoTime) return;
+    if (!canvas || !context || !texture) return;
 
-    const sourceWidth = video.videoWidth || 720;
-    const sourceHeight = video.videoHeight || 720;
-    // Normalize every source into the square transparent canvas by its
-    // longest edge. The shorter edge keeps transparent breathing room, which
-    // preserves the complete silhouette for landscape and portrait assets.
-    const longestEdge = Math.max(sourceWidth, sourceHeight);
-    const fitScale = Math.min(canvas.width, canvas.height) / longestEdge;
-    const drawWidth = Math.max(1, Math.round(sourceWidth * fitScale));
-    const drawHeight = Math.max(1, Math.round(sourceHeight * fitScale));
-    const drawX = Math.round((canvas.width - drawWidth) / 2);
-    const drawY = Math.round((canvas.height - drawHeight) / 2);
+    const layout = resolveVideoFrameLayout(sourceWidth, sourceHeight, this.videoLayoutForRequest);
+    const { drawX, drawY, drawWidth, drawHeight } = layout;
 
     context.clearRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(video, 0, 0, sourceWidth, sourceHeight, drawX, drawY, drawWidth, drawHeight);
+    context.drawImage(source, drawX, drawY, drawWidth, drawHeight);
     if (this.videoAlphaCheckPending) {
-      this.videoAlphaCheckPending = false;
-      this.videoHasAlpha = this.detectVideoAlpha(context, drawX, drawY, drawWidth, drawHeight);
-      if (!this.videoHasAlpha && this.styleIsCustom) {
-        this.onVideoWarning?.("当前宠物视频没有检测到 Alpha 通道，已回退默认企鹅。请从剪映导出真正透明的 WebM 视频。");
-        this.styleIsCustom = false;
-        this.styleAssets = DEFAULT_PET_STYLE_ASSETS;
-        this.prepareVideo(this.state);
+      if (this.videoAlphaProbeTime !== time) {
+        this.videoAlphaProbeTime = time;
+        this.videoHasAlpha = this.detectVideoAlpha(context, drawX, drawY, drawWidth, drawHeight);
+      }
+      const requiresAlpha = this.styleIsCustom
+        && (!(source instanceof HTMLVideoElement) || isManagedPetStyleVideoUrl(source.src));
+      if (!this.videoHasAlpha && requiresAlpha) {
+        const now = performance.now();
+        this.videoAlphaProbeDeadline ??= now + VIDEO_ALPHA_PROBE_GRACE_MS;
+        if (now < this.videoAlphaProbeDeadline) return;
+        if (source instanceof HTMLVideoElement) {
+          this.handleVideoFailure(this.videoRequestId, source.src, "当前动作没有解出透明画面，已切换到备用动作。");
+        } else this.failProtectedVideo(this.videoRequestId);
         return;
       }
+      this.videoAlphaCheckPending = false;
     }
+    if (Number.isFinite(durationMs) && durationMs > 0) this.finishPendingDurationWaiters(durationMs);
     if (!this.videoHasAlpha) {
       const image = context.getImageData(0, 0, canvas.width, canvas.height);
       this.removeConnectedBlackBackground(image);
       context.putImageData(image, 0, 0);
     }
     texture.needsUpdate = true;
-    this.lastVideoTime = video.currentTime;
+    this.lastVideoTime = time;
     if (this.transitionAwaitingVideoFrame) {
       this.transitionAwaitingVideoFrame = false;
       this.transitionElapsed = 0;
@@ -801,6 +1366,7 @@ export class ThreePetScene {
     this.canvas.addEventListener("pointermove", this.handlePointerMove);
     this.canvas.addEventListener("pointerup", this.handlePointerUp);
     this.canvas.addEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.addEventListener("lostpointercapture", this.handlePointerCancel);
     this.canvas.addEventListener("pointerleave", this.handlePointerLeave);
   }
 
@@ -811,7 +1377,7 @@ export class ThreePetScene {
       if (document.hidden) return;
 
       const now = performance.now();
-      if (now - this.lastRenderTime < RENDER_INTERVAL_MS) return;
+      if (now - this.lastRenderTime < this.renderIntervalMs) return;
       this.lastRenderTime = now;
 
       const delta = Math.min(this.clock.getDelta(), 0.05);
@@ -824,7 +1390,13 @@ export class ThreePetScene {
   }
 
   private update(delta: number): void {
-    if (!this.petRoot || !this.spriteCard) return;
+    if (!this.petRoot) return;
+    if (this.characterRuntimeActive && this.characterRuntime) {
+      this.updateRealtimeCharacter(delta);
+      this.updateWindowShape();
+      return;
+    }
+    if (!this.spriteCard) return;
 
     this.updateVideoFrame();
     this.updateTransition(delta);
@@ -859,8 +1431,33 @@ export class ThreePetScene {
     this.updateWindowShape();
   }
 
+  private updateRealtimeCharacter(delta: number): void {
+    if (!this.petRoot || !this.characterRuntime) return;
+
+    this.characterRuntime.update(delta);
+    const time = this.elapsed;
+    const breath = Math.sin(time * 2.15) * 0.018;
+    const targetBob = this.state === "happy" ? Math.abs(Math.sin(time * 6.4)) * 0.07 : breath;
+    const targetTilt = this.state === "angry" ? Math.sin(time * 9) * 0.035 : Math.sin(time * 1.1) * 0.012;
+    const targetPetOffsetY = targetBob + (this.state === "sleep" ? -0.04 : 0);
+    const targetCardRotationZ = this.state === "shy" ? -0.06 : 0;
+    const targetCardRotationX = this.state === "sleep" ? 0.06 : 0;
+
+    this.currentYaw = THREE.MathUtils.damp(this.currentYaw, this.targetYaw, 7, delta);
+    this.currentPetOffsetY = THREE.MathUtils.damp(this.currentPetOffsetY, targetPetOffsetY, 12, delta);
+    this.currentPetTilt = THREE.MathUtils.damp(this.currentPetTilt, targetTilt, 12, delta);
+    this.currentCardRotationZ = THREE.MathUtils.damp(this.currentCardRotationZ, targetCardRotationZ, 10, delta);
+    this.currentCardRotationX = THREE.MathUtils.damp(this.currentCardRotationX, targetCardRotationX, 10, delta);
+
+    this.petRoot.rotation.y = this.currentYaw;
+    this.petRoot.rotation.z = this.currentPetTilt;
+    this.petRoot.position.y = this.currentPetOffsetY;
+    this.characterRuntime.root.rotation.z = this.currentCardRotationZ;
+    this.characterRuntime.root.rotation.x = this.currentCardRotationX;
+  }
+
   private updateWindowShape(): void {
-    if ((!this.onWindowShapeChange && !this.onPetVisualBoundsChange) || !this.camera || !this.spriteMesh) return;
+    if ((!this.onWindowShapeChange && !this.onPetVisualBoundsChange) || !this.camera || (!this.spriteMesh && !this.characterRuntimeActive)) return;
     // Do not replace the native hit-test region while the pointer is held.
     // Animated alpha edges can otherwise make a border drag jump between
     // neighboring pixel rows.
@@ -868,6 +1465,30 @@ export class ThreePetScene {
 
     const now = performance.now();
     if (now - this.lastShapeUpdate < SHAPE_UPDATE_INTERVAL_MS) return;
+
+    if (this.characterRuntimeActive && this.characterRuntime) {
+      const bounds = this.characterRuntime.projectedBounds(this.camera, this.canvas.clientWidth, this.canvas.clientHeight);
+      if (!bounds) return;
+      const visualSignature = [bounds.left, bounds.top, bounds.width, bounds.height].join(",");
+      if (visualSignature !== this.lastVisualBoundsSignature) {
+        this.lastVisualBoundsSignature = visualSignature;
+        this.onPetVisualBoundsChange?.(bounds);
+      }
+      const rect: WindowShapeRect = {
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width,
+        height: bounds.height,
+      };
+      const signature = `${rect.x},${rect.y},${rect.width},${rect.height}`;
+      if (signature !== this.lastShapeSignature) {
+        this.lastShapeSignature = signature;
+        this.onWindowShapeChange?.([rect]);
+      }
+      this.shapeDirty = false;
+      this.lastShapeUpdate = now;
+      return;
+    }
 
     const sourceCanvas = this.usingVideo ? this.videoCanvas : this.spriteMaskCanvas;
     const sourceContext = this.usingVideo ? this.videoContext : this.spriteMaskContext;
@@ -1054,13 +1675,26 @@ export class ThreePetScene {
     this.shapeDirty = true;
   }
 
-  private updatePointer(event: PointerEvent): boolean {
+  updatePassivePointer(point: { x: number; y: number } | null): void {
+    if (this.pointerDown) return;
+    if (!point) this.targetYaw = 0;
+    this.setHovered(point !== null && this.updatePointer({ clientX: point.x, clientY: point.y }));
+  }
+
+  private updatePointer(event: Pick<MouseEvent, "clientX" | "clientY">): boolean {
     const bounds = this.canvas.getBoundingClientRect();
     this.pointer.x = ((event.clientX - bounds.left) / bounds.width) * 2 - 1;
     this.pointer.y = -((event.clientY - bounds.top) / bounds.height) * 2 + 1;
     if (!this.camera || !this.petRoot) return false;
 
     this.raycaster.setFromCamera(this.pointer, this.camera);
+    if (this.characterRuntimeActive && this.characterRuntime) {
+      const hit = this.characterRuntime.intersect(this.raycaster).length > 0;
+      if (!this.pointerDown && hit) {
+        this.targetYaw = THREE.MathUtils.clamp(this.pointer.x * 0.5, -0.5, 0.5);
+      }
+      return hit;
+    }
     const intersection = this.spriteMesh ? this.raycaster.intersectObject(this.spriteMesh, false)[0] : undefined;
     if (!intersection?.uv) return false;
 

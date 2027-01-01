@@ -1,10 +1,10 @@
 # Contributing
 
-Thank you for helping improve Penguin Desktop Pet. The source code is licensed under MIT. Contributions will be accepted through the public GitHub repository after its owner and URL are configured.
+Thank you for helping improve Petomoko. The source code is licensed under MIT. Please submit a pull request against the desktop source branch.
 
 ## Before making a change
 
-1. Read `docs/plans/OPEN_SOURCE_READINESS_PLAN.md` and the relevant project skill reference.
+1. Read [the release guidelines](RELEASE.md) and [privacy notes](PRIVACY.md).
 2. Keep secrets, account data, chat history, logs, screenshots, backups, and absolute personal paths out of the repository.
 3. Keep platform SDKs, credentials, network lifecycle, persistence, and routing in `src/main`; keep Renderer changes focused on presentation and narrow IPC.
 

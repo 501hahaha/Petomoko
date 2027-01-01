@@ -28,6 +28,7 @@ const MAX_MEMORY_CONTENT_LENGTH = 600;
 const MAX_MEMORY_ROWS = 500;
 const MAX_CONTEXT_ENTRIES = 12;
 const MAX_CANDIDATES = 100;
+const MAX_OBSERVATION_ROWS = 10000;
 const MEMORY_OWNER = "primary-user";
 
 export const PRIMARY_MEMORY_OWNER = MEMORY_OWNER;
@@ -36,6 +37,7 @@ export const PRIMARY_MEMORY_OWNER = MEMORY_OWNER;
 export function memoryOwnerKeyFor(ownerId: string): string {
   const normalized = normalizeSafeText(ownerId, 512);
   if (!normalized || normalized === MEMORY_OWNER) return MEMORY_OWNER;
+  if (/^external-[a-f0-9]{32}$/.test(normalized)) return normalized;
   return `external-${createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 32)}`;
 }
 
@@ -102,6 +104,44 @@ function safeMemoryId(value: unknown): string | null {
 function boundedScore(value: unknown, fallback: number): number {
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : fallback;
+}
+
+export function memoryObservationEventKey(
+  source: string,
+  ownerId: string,
+  conversationId: string,
+  messageId: string,
+): string {
+  const ownerKey = memoryOwnerKeyFor(ownerId);
+  const conversationKey = createHash("sha256").update(normalizeSafeText(conversationId, 512), "utf8").digest("hex").slice(0, 32);
+  const eventId = createHash("sha256").update(normalizeSafeText(messageId, 256), "utf8").digest("hex").slice(0, 32);
+  return createHash("sha256").update(`${source}:${ownerKey}:${conversationKey}:${eventId}`, "utf8").digest("hex");
+}
+
+export type MemoryObservationState = "queued" | "processing" | "processed" | "failed" | "deferred";
+
+export interface MemoryObservationSummary {
+  queued: number;
+  processing: number;
+  processed: number;
+  failed: number;
+  deferred: number;
+}
+
+export interface MemoryAutomationActivitySummary {
+  recentProcessedMessages: number;
+  recentQueuedMessages: number;
+  recentProcessingMessages: number;
+  recentFailedMessages: number;
+  recentCandidateCount: number;
+  lastProcessedAt: string | null;
+  approvedMemoryCount: number;
+  lastMemoryUpdatedAt: string | null;
+}
+
+export interface MemoryHistoryCheckpoint {
+  index: number;
+  fingerprint: string;
 }
 
 function boundedRankScore(value: unknown, fallback = 0): number {
@@ -220,6 +260,25 @@ export class MemoryStore {
         owner_key UNINDEXED,
         content,
         tokenize = 'unicode61'
+      );
+      CREATE TABLE IF NOT EXISTS memory_observation_events (
+        event_key TEXT PRIMARY KEY,
+        owner_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        conversation_key TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        state TEXT NOT NULL,
+        candidate_count INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_observation_owner_state ON memory_observation_events(owner_key, state, updated_at);
+      CREATE TABLE IF NOT EXISTS memory_history_checkpoints (
+        source_hash TEXT NOT NULL,
+        conversation_hash TEXT NOT NULL,
+        cursor_index INTEGER NOT NULL,
+        cursor_fingerprint TEXT NOT NULL,
+        PRIMARY KEY(source_hash, conversation_hash)
       );
     `);
     this.ensureColumn("importance", "REAL NOT NULL DEFAULT 0.7");
@@ -674,11 +733,141 @@ export class MemoryStore {
     this.db.close();
   }
 
+  beginObservation(input: {
+    eventKey: string;
+    ownerId: string;
+    source: string;
+    conversationId: string;
+    observedAt: string;
+  }, recoverInterrupted = false): boolean {
+    const eventKey = /^[a-f0-9]{64}$/i.test(input.eventKey) ? input.eventKey.toLowerCase() : "";
+    if (!eventKey) return false;
+    const ownerKey = this.resolveOwnerKey(input.ownerId);
+    const source = normalizeSafeText(input.source, 24) || "unknown";
+    const conversationKey = createHash("sha256").update(normalizeSafeText(input.conversationId, 512), "utf8").digest("hex").slice(0, 32);
+    const observedAt = Number.isFinite(Date.parse(input.observedAt)) ? new Date(input.observedAt).toISOString() : now();
+    const current = this.db.prepare("SELECT state, updated_at FROM memory_observation_events WHERE event_key = ?").get(eventKey) as { state?: string; updated_at?: string } | undefined;
+    if (current?.state === "processed") return false;
+    const updatedAt = current?.updated_at ? Date.parse(current.updated_at) : NaN;
+    const stale = Number.isFinite(updatedAt) && Date.now() - updatedAt > 10 * 60 * 1000;
+    if (!recoverInterrupted && current?.state === "failed" && Number.isFinite(updatedAt) && Date.now() - updatedAt < 60 * 60 * 1000) return false;
+    if ((current?.state === "queued" || current?.state === "processing") && !stale && !recoverInterrupted) return false;
+    this.db.prepare(`
+      INSERT INTO memory_observation_events (event_key, owner_key, source, conversation_key, observed_at, state, candidate_count, attempts, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'queued', 0, 1, ?)
+      ON CONFLICT(event_key) DO UPDATE SET
+        state = 'queued', attempts = memory_observation_events.attempts + 1, updated_at = excluded.updated_at
+    `).run(eventKey, ownerKey, source, conversationKey, observedAt, now());
+    this.pruneObservationEvents();
+    return true;
+  }
+
+  updateObservationState(eventKey: string, state: MemoryObservationState, candidateCount = 0): void {
+    if (!/^[a-f0-9]{64}$/i.test(eventKey)) return;
+    this.db.prepare("UPDATE memory_observation_events SET state = ?, candidate_count = ?, updated_at = ? WHERE event_key = ?")
+      .run(state, Math.max(0, Math.min(100, Math.floor(candidateCount))), now(), eventKey.toLowerCase());
+  }
+
+  hasProcessedObservation(eventKey: string): boolean {
+    if (!/^[a-f0-9]{64}$/i.test(eventKey)) return false;
+    const row = this.db.prepare("SELECT state FROM memory_observation_events WHERE event_key = ?").get(eventKey.toLowerCase()) as { state?: string } | undefined;
+    return row?.state === "processed";
+  }
+
+  getHistoryCheckpoint(source: string, conversationId: string): MemoryHistoryCheckpoint | null {
+    const sourceValue = normalizeSafeText(source, 24);
+    const conversationValue = normalizeSafeText(conversationId, 512);
+    if (!sourceValue || !conversationValue) return null;
+    const sourceHash = createHash("sha256").update(sourceValue, "utf8").digest("hex");
+    const conversationHash = createHash("sha256").update(conversationValue, "utf8").digest("hex");
+    const row = this.db.prepare("SELECT cursor_index, cursor_fingerprint FROM memory_history_checkpoints WHERE source_hash = ? AND conversation_hash = ?")
+      .get(sourceHash, conversationHash) as { cursor_index?: number; cursor_fingerprint?: string } | undefined;
+    if (!row || !Number.isInteger(row.cursor_index) || (row.cursor_index ?? -1) < 0 || !/^[a-f0-9]{64}$/i.test(row.cursor_fingerprint ?? "")) return null;
+    return { index: Number(row.cursor_index), fingerprint: row.cursor_fingerprint!.toLowerCase() };
+  }
+
+  setHistoryCheckpoint(source: string, conversationId: string, cursor: MemoryHistoryCheckpoint): void {
+    const sourceValue = normalizeSafeText(source, 24);
+    const conversationValue = normalizeSafeText(conversationId, 512);
+    if (!sourceValue || !conversationValue || !Number.isInteger(cursor.index) || cursor.index < 0 || !/^[a-f0-9]{64}$/i.test(cursor.fingerprint)) return;
+    const sourceHash = createHash("sha256").update(sourceValue, "utf8").digest("hex");
+    const conversationHash = createHash("sha256").update(conversationValue, "utf8").digest("hex");
+    this.db.prepare(`
+      INSERT INTO memory_history_checkpoints (source_hash, conversation_hash, cursor_index, cursor_fingerprint)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(source_hash, conversation_hash) DO UPDATE SET
+        cursor_index = excluded.cursor_index,
+        cursor_fingerprint = excluded.cursor_fingerprint
+    `).run(sourceHash, conversationHash, cursor.index, cursor.fingerprint.toLowerCase());
+  }
+
+  observationSummary(): MemoryObservationSummary {
+    const rows = this.db.prepare("SELECT state, COUNT(*) AS count FROM memory_observation_events GROUP BY state").all() as Array<{ state?: string; count?: number }>;
+    const counts = new Map(rows.map((row) => [row.state ?? "", Number(row.count) || 0]));
+    return {
+      queued: counts.get("queued") ?? 0,
+      processing: counts.get("processing") ?? 0,
+      processed: counts.get("processed") ?? 0,
+      failed: counts.get("failed") ?? 0,
+      deferred: counts.get("deferred") ?? 0,
+    };
+  }
+
+  automationActivitySummary(since: string): MemoryAutomationActivitySummary {
+    const activity = this.db.prepare(`
+      SELECT
+        SUM(CASE WHEN state = 'processed' THEN 1 ELSE 0 END) AS processed,
+        SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END) AS queued,
+        SUM(CASE WHEN state = 'processing' THEN 1 ELSE 0 END) AS processing,
+        SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN state = 'processed' THEN candidate_count ELSE 0 END) AS candidates,
+        MAX(CASE WHEN state = 'processed' THEN updated_at END) AS last_processed_at
+      FROM memory_observation_events
+      WHERE observed_at >= ?
+    `).get(since) as {
+      processed?: number;
+      queued?: number;
+      processing?: number;
+      failed?: number;
+      candidates?: number;
+      last_processed_at?: string | null;
+    } | undefined;
+    const memories = this.db.prepare(`
+      SELECT COUNT(*) AS count, MAX(updated_at) AS last_updated_at
+      FROM memories
+      WHERE status = 'approved'
+    `).get() as { count?: number; last_updated_at?: string | null } | undefined;
+    return {
+      recentProcessedMessages: Number(activity?.processed) || 0,
+      recentQueuedMessages: Number(activity?.queued) || 0,
+      recentProcessingMessages: Number(activity?.processing) || 0,
+      recentFailedMessages: Number(activity?.failed) || 0,
+      recentCandidateCount: Number(activity?.candidates) || 0,
+      lastProcessedAt: typeof activity?.last_processed_at === "string" ? activity.last_processed_at : null,
+      approvedMemoryCount: Number(memories?.count) || 0,
+      lastMemoryUpdatedAt: typeof memories?.last_updated_at === "string" ? memories.last_updated_at : null,
+    };
+  }
+
   /** Add columns introduced by newer memory versions without replacing the user's database. */
   private ensureColumn(column: string, definition: string): void {
     const columns = this.db.prepare("PRAGMA table_info(memories)").all() as Array<{ name?: string }>;
     if (columns.some((row) => row.name === column)) return;
     this.db.exec(`ALTER TABLE memories ADD COLUMN ${column} ${definition}`);
+  }
+
+  private pruneObservationEvents(): void {
+    const count = this.db.prepare("SELECT COUNT(*) AS count FROM memory_observation_events").get() as { count?: number };
+    if ((Number(count?.count) || 0) <= MAX_OBSERVATION_ROWS) return;
+    this.db.prepare(`
+      DELETE FROM memory_observation_events
+      WHERE event_key IN (
+        SELECT event_key FROM memory_observation_events
+        WHERE state IN ('processed', 'deferred')
+        ORDER BY updated_at ASC
+        LIMIT ?
+      )
+    `).run(Math.max(1, (Number(count?.count) || 0) - MAX_OBSERVATION_ROWS));
   }
 
   private backfillMetadata(): void {

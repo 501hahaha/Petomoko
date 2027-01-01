@@ -55,6 +55,8 @@ export function stableEventId(prefix, ...parts) {
 }
 
 export function sendToPet(source, payload) {
+  // These turns already report lifecycle through the originating controller.
+  if (process.env.PENGUIN_MANAGED_AGENT_TURN === "1") return true;
   const sender = fileURLToPath(new URL("./agent-event-bridge.mjs", import.meta.url));
   const result = spawnSync(process.execPath, [sender, "--source", source, "-"], {
     input: `${JSON.stringify(payload)}\n`,

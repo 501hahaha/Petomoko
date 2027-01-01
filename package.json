@@ -1,20 +1,57 @@
 {
-  "name": "penguin-desktop-pet",
-  "version": "1.0.9",
+  "name": "petomoko",
+  "version": "1.0.10",
   "private": true,
-  "description": "A transparent Electron desktop pet built around the supplied penguin artwork.",
+  "description": "Petomoko is a desktop companion built with Electron.",
   "main": "out/main/main.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node scripts/run-dev.cjs",
     "build": "electron-vite build",
-    "preview": "electron-vite preview",
+    "preview": "node scripts/run-dev.cjs preview",
     "typecheck": "tsc --noEmit",
+    "test:windows-dev-runtime": "node scripts/test-windows-dev-runtime.cjs",
+    "test:project-hub-p5": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/project-hub-p5-test src/main/projectIntelligence/tests/ProjectHubTest.ts src/main/projectIntelligence/tests/ProjectHubIpcTest.ts src/main/projectIntelligence/tests/ProjectHubSafetyTest.ts && node out/project-hub-p5-test/src/main/projectIntelligence/tests/ProjectHubTest.js && node out/project-hub-p5-test/src/main/projectIntelligence/tests/ProjectHubIpcTest.js && node out/project-hub-p5-test/src/main/projectIntelligence/tests/ProjectHubSafetyTest.js",
+    "test:app-single-instance": "npm run build && node scripts/agents/app-single-instance.cjs",
+    "test:agent-cli-runtime": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/agent-cli-runtime-self-test src/main/agents/tests/AgentCliRuntimeTest.ts && node scripts/run-agent-cli-runtime-self-test.cjs",
+    "test:screen-capture": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/screen-capture-self-test src/main/media/tests/ScreenCaptureTest.ts && node scripts/run-screen-capture-self-test.cjs",
+    "test:agent-onboarding": "node scripts/agents/run-onboarding-tests.cjs",
+    "test:bili-plugin-reply": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/bili-plugin-reply-self-test src/main/wechat/tests/BiliPluginReplyTest.ts && node out/bili-plugin-reply-self-test/src/main/wechat/tests/BiliPluginReplyTest.js",
+    "test:agent-settings-ui": "npm run build && node scripts/agents/agent-settings-ui.cjs",
+    "test:realtime-chat-ui": "npm run build && node scripts/agents/agent-settings-ui.cjs --realtime-chat-only",
+    "test:dsh-supervision-ui": "npm run build && node scripts/agents/dsh-task-supervision-ui.cjs",
+    "test:bot-status-presentation": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/bot-status-presentation-self-test src/renderer/tests/BotStatusPresentationTest.ts && node out/bot-status-presentation-self-test/src/renderer/tests/BotStatusPresentationTest.js",
+    "test:task-tray-motion": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/task-tray-motion-self-test src/renderer/tests/TaskTrayMotionTest.ts && node out/task-tray-motion-self-test/src/renderer/tests/TaskTrayMotionTest.js",
+    "test:pet-ai": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-ai-self-test src/ai/tests/PetAITest.ts && node scripts/run-pet-ai-self-test.cjs",
+    "test:pet-state": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-state-self-test src/ai/tests/PetAITest.ts src/pet/tests/PetStyleStateMappingTest.ts src/pet/tests/PetActionDurationWaiterTest.ts && node scripts/run-pet-state-self-test.cjs",
+    "test:agent-tasks": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/agent-task-self-test src/main/pet/tests/AgentTaskLifecycleTest.ts && node scripts/run-agent-task-self-test.cjs",
+    "test:codex-five-hour": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/codex-five-hour-self-test src/main/pet/tests/CodexFiveHourMonitorTest.ts && node out/codex-five-hour-self-test/src/main/pet/tests/CodexFiveHourMonitorTest.js",
+    "test:dsh-session-watcher": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/dsh-session-watcher-self-test src/main/pet/tests/DshSessionWatcherTest.ts && node out/dsh-session-watcher-self-test/src/main/pet/tests/DshSessionWatcherTest.js",
+    "test:balance-quota": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/balance-quota-self-test src/main/tests/BalanceQuotaTest.ts && node scripts/run-balance-quota-self-test.cjs",
+    "test:pet-store-bundle": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-bundle-self-test src/main/tests/PetStoreBundleTest.ts && node scripts/run-pet-store-bundle-self-test.cjs",
+    "test:pet-store-install": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-install-self-test src/main/tests/PetStoreInstallTest.ts && node scripts/run-pet-store-install-self-test.cjs",
+    "test:pet-store-license": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-license-self-test src/main/tests/PetStoreLicenseTest.ts && node scripts/run-pet-store-license-self-test.cjs",
+    "test:pet-store-catalog": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-catalog-self-test src/main/tests/PetStoreCatalogTest.ts && node out/pet-store-catalog-self-test/src/main/tests/PetStoreCatalogTest.js",
+    "test:pet-store-protected": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-protected-self-test src/main/tests/ProtectedPetStyleTest.ts src/main/petStoreProtectedMedia.ts && node --test out/pet-store-protected-self-test/src/main/tests/ProtectedPetStyleTest.js",
+    "test:pet-store-client": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-store-client-self-test src/main/tests/PetStoreClientTest.ts && node out/pet-store-client-self-test/src/main/tests/PetStoreClientTest.js",
+    "test:claude-agent-hook": "node scripts/ClaudeAgentHookTest.mjs",
+    "test:pet-agent-core": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-agent-core-self-test src/main/pet/tests/PetAgentCoreContractTest.ts && node scripts/run-pet-agent-core-self-test.cjs",
+    "test:pet-agent-desktop-command": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/pet-agent-desktop-command-self-test src/main/pet/tests/PetAgentDesktopCommandTest.ts && node scripts/run-pet-agent-desktop-command-self-test.cjs",
+    "test:character-manifest": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/character-manifest-self-test src/renderer/three/tests/CharacterManifestContractTest.ts && node scripts/run-character-manifest-self-test.cjs",
+    "test:qq-inbound": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/qq-inbound-self-test src/main/channels/tests/QQChannelAdapterTest.ts && node scripts/run-qq-inbound-self-test.cjs",
     "test:zerotoken": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/zerotoken-self-test src/main/zerotoken/tests/ZeroTokenIntegrationTest.ts src/main/zerotoken/tests/ZeroTokenApiTest.ts src/main/zerotoken/api/ZeroTokenApiServer.ts && electron scripts/run-zerotoken-integration-test.cjs",
-    "start": "electron .",
-    "release:check": "node scripts/check-public-release.mjs",
+    "test:zerotoken-agent-contract": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/agent-onboarding-zerotoken src/main/zerotoken/tests/ZeroTokenAgentContractTest.ts src/main/zerotoken/tests/ZeroTokenApiTest.ts src/main/zerotoken/api/ZeroTokenApiServer.ts && node scripts/run-zero-token-agent-contract-test.cjs",
+    "start": "node scripts/run-dev.cjs start",
+    "release:check": "npm run release:credentials && node scripts/check-public-release.mjs",
+    "release:credentials": "node scripts/check-release-credentials.mjs",
+    "test:release-credentials": "node --test scripts/release-credential-rules.test.mjs",
+    "update-manifest:sign": "node scripts/update-manifest-signing.mjs sign",
+    "update-manifest:verify": "node scripts/update-manifest-signing.mjs verify",
+    "test:update-signing": "node scripts/update-manifest-signing.test.mjs",
+    "test:update-service": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/update-service-self-test src/main/tests/UpdateServiceTest.ts && node --test out/update-service-self-test/src/main/tests/UpdateServiceTest.js",
     "release:checksums": "node scripts/create-checksums.mjs",
     "package:dir": "npm run build && electron-builder --dir --win --x64",
-    "package:win": "npm run build && electron-builder --win nsis portable --x64"
+    "package:win": "npm run build && electron-builder --win nsis portable --x64",
+    "test:project-input": "tsc --target ES2022 --module CommonJS --moduleResolution Node --esModuleInterop --skipLibCheck --rootDir . --outDir out/project-intelligence-runtime-test src/main/projectIntelligence/tests/ProjectInputBoundaryTest.ts && node out/project-intelligence-runtime-test/src/main/projectIntelligence/tests/ProjectInputBoundaryTest.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
@@ -22,6 +59,8 @@
     "electron": "^37.2.6",
     "electron-builder": "^26.0.12",
     "electron-vite": "^4.0.0",
+    "pngjs": "^5.0.0",
+    "resedit": "^1.7.2",
     "typescript": "^5.8.3",
     "vite": "^7.0.0"
   },
@@ -32,19 +71,23 @@
     "@types/qrcode": "^1.5.6",
     "dingtalk-stream": "2.1.5",
     "qrcode": "^1.5.4",
+    "quickjs-emscripten": "^0.31.0",
+    "undici": "6.28.0",
     "three": "^0.185.1"
   },
   "build": {
     "appId": "com.penguin.desktop.pet",
-    "productName": "Penguin Desktop Pet",
+    "productName": "Petomoko",
     "asar": true,
     "directories": {
       "output": "release"
     },
     "files": [
-      "out/**/*",
-      "video/alpha-webm/**/*",
-      "video/抠图/**/*",
+      "out/main/**/*",
+      "out/preload/**/*",
+      "out/renderer/**/*",
+      "assets/**/*",
+      "video/**/*",
       "package.json"
     ],
     "win": {
@@ -62,22 +105,27 @@
           ]
         }
       ],
-      "artifactName": "PenguinDesktopPet-${version}-${os}-${arch}.${ext}",
-      "icon": "build/penguin-icon.ico"
+      "artifactName": "Petomoko-${version}-${os}-${arch}.${ext}",
+      "icon": "build/petomoko.ico"
     },
     "nsis": {
       "oneClick": true,
       "perMachine": false,
       "allowElevation": false,
-      "artifactName": "PenguinDesktopPet-${version}-win-${arch}-setup.${ext}"
+      "include": "build/petomoko-installer.nsh",
+      "artifactName": "Petomoko-${version}-win-${arch}-setup.${ext}"
     },
     "portable": {
-      "artifactName": "PenguinDesktopPet-${version}-win-${arch}-portable.${ext}"
+      "artifactName": "Petomoko-${version}-win-${arch}-portable.${ext}"
     },
     "extraResources": [
       {
-        "from": "build/penguin-icon.png",
-        "to": "penguin-icon.png"
+        "from": "build/petomoko.ico",
+        "to": "petomoko.ico"
+      },
+      {
+        "from": "build/petomoko.png",
+        "to": "petomoko.png"
       }
     ],
     "publish": [

@@ -1,4 +1,5 @@
 import type { TaskNotificationPlatform } from "../../settings/types";
+import type { BotTaskOrigin } from "../channels/types";
 
 /**
  * Agent 编排的跨层类型契约。
@@ -72,6 +73,20 @@ export interface AgentTaskMessageRequest {
   workspaceId?: string;
 }
 
+/**
+ * 安全的任务来源回执地址。它只用于主进程内把委派任务绑定回发起会话，
+ * 不携带微信 context token、聊天正文、凭据或宿主路径。
+ */
+export interface AgentTaskNotificationTargetRef {
+  platform: TaskNotificationPlatform;
+  channelId: string;
+  conversationId: string;
+  conversationType: "direct" | "group";
+  messageId: string;
+  accountId?: string;
+  botAccountId?: string;
+}
+
 export type AgentTaskRequest = AgentDispatchRequest | AgentTaskMessageRequest;
 
 export type AgentEndpointBridgeMessageNormalization =
@@ -104,6 +119,7 @@ export interface DelegationTask {
   requestId: string;
   parentConversationId?: string;
   controllerAgentId: string;
+  botOrigin?: BotTaskOrigin;
   targetEndpointId: string;
   agentId: string;
   surface: AgentEndpointSurface;

@@ -43,12 +43,12 @@ export interface WeChatMessageItem {
 
 export interface WeChatMessage {
   message_type?: number;
-  from_user_id?: string;
-  context_token?: string;
+  from_user_id?: string | number;
+  context_token?: string | number;
   /** iLink 入站消息的稳定 wire id；用于去重与乱序恢复（不同版本字段名不同）。 */
-  msg_id?: string;
-  message_id?: string;
-  client_id?: string;
+  msg_id?: string | number;
+  message_id?: string | number;
+  client_id?: string | number;
   item_list?: WeChatMessageItem[];
 }
 
@@ -64,16 +64,24 @@ interface UploadUrlResponse {
   upload_full_url?: string;
 }
 
+function normalizeProtocolString(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value).trim();
+  return "";
+}
+
 export function loadSession(tokenFile: string): WeChatSession | null {
   try {
     const raw = readFileSync(tokenFile, "utf8");
     const parsed = JSON.parse(raw) as Partial<WeChatSession>;
-    if (parsed.token && parsed.baseUrl) {
+    const token = normalizeProtocolString(parsed.token);
+    const baseUrl = normalizeProtocolString(parsed.baseUrl);
+    if (token && baseUrl) {
       return {
-        token: parsed.token,
-        baseUrl: parsed.baseUrl,
-        accountId: parsed.accountId ?? "",
-        userId: parsed.userId ?? "",
+        token,
+        baseUrl,
+        accountId: normalizeProtocolString(parsed.accountId),
+        userId: normalizeProtocolString(parsed.userId),
       };
     }
     return null;
@@ -245,8 +253,9 @@ export async function sendTextMessage(
   session: WeChatSession,
   toUserId: string,
   text: string,
-  contextToken?: string,
+  contextToken?: string | number,
 ): Promise<void> {
+  const normalizedContextToken = normalizeProtocolString(contextToken);
   const body = {
     msg: {
       from_user_id: "",
@@ -254,7 +263,7 @@ export async function sendTextMessage(
       client_id: `penguin-${crypto.randomUUID()}`,
       message_type: 2,
       message_state: 2,
-      ...(contextToken?.trim() ? { context_token: contextToken.trim() } : {}),
+      ...(normalizedContextToken ? { context_token: normalizedContextToken } : {}),
       item_list: [{ type: 1, text_item: { text } }],
     },
     base_info: { channel_version: config.channelVersion },
@@ -286,11 +295,12 @@ export async function sendImageMessage(
   session: WeChatSession,
   toUserId: string,
   source: string,
-  contextToken?: string,
+  contextToken?: string | number,
   caption?: string,
 ): Promise<void> {
   const image = await loadImageSource(source);
   const uploaded = await uploadImage(config, session, toUserId, image.buffer);
+  const normalizedContextToken = normalizeProtocolString(contextToken);
 
   if (caption?.trim()) {
     await sendTextMessage(config, session, toUserId, caption.trim(), contextToken);
@@ -303,7 +313,7 @@ export async function sendImageMessage(
       client_id: `penguin-${crypto.randomUUID()}`,
       message_type: 2,
       message_state: 2,
-      ...(contextToken?.trim() ? { context_token: contextToken.trim() } : {}),
+      ...(normalizedContextToken ? { context_token: normalizedContextToken } : {}),
       item_list: [
         {
           type: IMAGE_MESSAGE_TYPE,

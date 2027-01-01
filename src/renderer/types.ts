@@ -1,11 +1,11 @@
-import type { LocalDataActionResult, LocalDataSummary, PetSettings, PetSettingsUpdate, PetStyle, PetStyleActionResult, PetStyleAssetUrls, ZeroTokenSettings } from "../settings/types";
+import type { Character3DActionResult, Character3DResolveResult, Character3DRuntimeStatusReport, Character3DSettings, Character3DStatusSnapshot, LocalDataActionResult, LocalDataSummary, MemoryAutomationStatus, PetSettings, PetSettingsUpdate, PetStyle, PetStyleActionResult, PetStyleAssetUrls, PetStoreAuthActionResult, PetStoreCatalogSnapshot, PetStoreClientSnapshot, PetStoreEntitlementsSnapshot, PetStoreActionResult, PetStoreInstallActionResult, PetStoreOrderActionResult, PetStoreOrderQueryResult, PetStoreOrdersSnapshot, PetStorePaymentPresentationResult, PetStorePurchaseInstallResult, PetStoreWechatLoginStartResult, PetStoreWechatLoginStatusResult, ZeroTokenSettings } from "../settings/types";
 import type { AgentConfig, AgentControllerStatus, AgentHealthCheckResult, AgentModelOption, AgentTestResult, LocalAgentInfo } from "../agents/types";
 import type { AgentEndpointSnapshot } from "../main/agents/AgentEndpointRegistry";
 import type { BotChannelEvent, ChannelStatus } from "../main/channels/types";
 import type { QQQrLoginEvent } from "../main/channels/qqQrLogin";
 import type { FeishuQrLoginEvent } from "../main/channels/feishuQrLogin";
 import type { AgentStatus, WeChatEvent, WeChatQrLoginStatus, WeChatStatus } from "../main/wechat/events";
-import type { CcSwitchImportResult, CcSwitchStatus, UpdateCheckResult } from "../main/systemTypes";
+import type { CcSwitchImportResult, CcSwitchStatus, LaunchAtStartupStatus, UpdateCheckResult, UpdateDownloadProgress, UpdateDownloadResult } from "../main/systemTypes";
 import type { AgentTaskActivity, AgentTaskCompletion, AgentTaskSnapshot, PetPerceptionEvent, PetPerceptionRun, PetPerceptionSnapshot } from "../main/pet/perceptionTypes";
 import type { MemoryEntry, MemoryEntryStatus } from "../main/agents/orchestrationTypes";
 import type { MemorySummary } from "../main/memory/MemoryStore";
@@ -16,14 +16,21 @@ import type { AgentEvent } from "../main/events/EventTypes";
 import type { ZeroTokenProviderStatus } from "../main/agents/ZeroTokenProvider";
 import type { WebModelProvider, WebModelModel } from "../main/agents/WebModelRuntimeTypes";
 import type { RuntimeLogEntry, RuntimeProvider } from "../main/runtime/types";
+import type { DesktopCommandApproval, DesktopCommandCancel, DesktopCommandFeedback, DesktopCommandRequest, DesktopCommandResult } from "../main/pet/petAgentDesktopCommandTypes";
+import type { BalanceQuotaProviderSnapshot, BalanceQuotaSnapshot } from "../main/balanceQuota";
+import type { ProjectIntelligenceApi } from "../main/projectIntelligence/runtime";
+import type { ProjectHubApi } from "../main/projectIntelligence/hubTypes";
 
 export type { AgentWindowFollowStatus } from "../main/media/AgentWindowTracker";
+export type { DesktopCaptureDisplay } from "../main/media/DesktopCaptureService";
 
 export type { AgentStatus, WeChatEvent, WeChatStatus } from "../main/wechat/events";
 export type { BotChannelEvent, BotPlatform, ChannelStatus } from "../main/channels/types";
 export type { AgentTaskActivity, AgentTaskCompletion, AgentTaskSnapshot, PetPerceptionEvent, PetPerceptionRun, PetPerceptionSnapshot } from "../main/pet/perceptionTypes";
 
 export interface PenguinPetApi {
+  projectIntelligence: ProjectIntelligenceApi;
+  projectHub: ProjectHubApi;
   hide: () => Promise<void>;
   close: () => Promise<void>;
   beginWindowDrag: () => void;
@@ -31,9 +38,10 @@ export interface PenguinPetApi {
   moveWindow: () => void;
   onWindowEdge: (listener: (edge: { left: boolean; right: boolean; top: boolean }) => void) => () => void;
   setWindowShape: (rects: WindowShapeRect[]) => void;
-  setTaskTrayExpanded: (expanded: boolean) => void;
+  setTaskTrayExpanded: (expanded: boolean) => Promise<boolean>;
   showContextMenu: () => void;
   setMousePassthrough: (ignore: boolean) => void;
+  onPetPointerPosition: (listener: (point: { x: number; y: number } | null) => void) => () => void;
   version: () => Promise<string>;
   agents: {
     discover: () => Promise<LocalAgentInfo[]>;
@@ -43,6 +51,12 @@ export interface PenguinPetApi {
   };
   controller: {
     status: () => Promise<AgentControllerStatus>;
+  };
+  desktopCommand: {
+    submit: (request: DesktopCommandRequest) => Promise<DesktopCommandResult>;
+    approve: (approval: DesktopCommandApproval) => Promise<DesktopCommandResult>;
+    cancel: (request: DesktopCommandCancel) => Promise<DesktopCommandResult>;
+    subscribe: (listener: (feedback: DesktopCommandFeedback) => void) => () => void;
   };
   petPerception: {
     getStatus: () => Promise<PetPerceptionSnapshot | null>;
@@ -88,7 +102,10 @@ export interface PenguinPetApi {
   };
   updates: {
     check: () => Promise<UpdateCheckResult>;
-    openDownload: (url: string) => Promise<{ ok: boolean; detail: string }>;
+    download: (kind: "nsis" | "portable") => Promise<UpdateDownloadResult>;
+    cancel: () => Promise<{ ok: boolean; detail: string }>;
+    openRelease: (url: string) => Promise<{ ok: boolean; detail: string }>;
+    subscribe: (listener: (progress: UpdateDownloadProgress) => void) => () => void;
   };
   links: {
     /** 在系统浏览器中打开钉钉官方接入文档/后台链接（仅限 allowlist 主机） */
@@ -96,6 +113,7 @@ export interface PenguinPetApi {
   };
   memory: {
     summary: () => Promise<MemorySummary>;
+    automationStatus: () => Promise<MemoryAutomationStatus>;
     list: (status?: MemoryEntryStatus) => Promise<MemoryEntry[]>;
     search: (query: string) => Promise<Array<{ entry: MemoryEntry; score: number }>>;
     approve: (id: string) => Promise<{ ok: boolean; detail: string }>;
@@ -119,6 +137,10 @@ export interface PenguinPetApi {
     endDrag: () => void;
     subscribe: (listener: (settings: PetSettings) => void) => () => void;
   };
+  launchAtStartup: {
+    getStatus: () => Promise<LaunchAtStartupStatus>;
+    setEnabled: (enabled: boolean) => Promise<LaunchAtStartupStatus>;
+  };
   screenCapture: {
     listDisplays: () => Promise<DesktopCaptureDisplay[]>;
     getStatus: (agentId?: string) => Promise<AgentWindowFollowStatus>;
@@ -127,12 +149,53 @@ export interface PenguinPetApi {
   petStyles: {
     list: () => Promise<PetStyle[]>;
     assets: (styleId: string) => Promise<PetStyleAssetUrls>;
+    protectedStart: (styleId: string, state: string) => Promise<import("../settings/types").ProtectedPetPlaybackInfo | null>;
+    protectedFrame: (id: string) => Promise<import("../settings/types").ProtectedPetFrame | null>;
+    protectedStop: (id: string) => void;
     importFolder: () => Promise<PetStyleActionResult>;
     importState: (styleId: string, state: string) => Promise<PetStyleActionResult>;
     addCustomState: (styleId: string, name: string) => Promise<PetStyleActionResult>;
     rename: (styleId: string, name: string) => Promise<PetStyleActionResult>;
     removeCustomState: (styleId: string, stateId: string) => Promise<PetStyleActionResult>;
     remove: (styleId: string) => Promise<PetStyleActionResult>;
+  };
+  petStore: {
+    status: () => Promise<PetStoreClientSnapshot>;
+    register: (accountName: string, password: string) => Promise<PetStoreAuthActionResult>;
+    login: (accountName: string, password: string) => Promise<PetStoreAuthActionResult>;
+    wechatLoginStart: () => Promise<PetStoreWechatLoginStartResult>;
+    wechatLoginStatus: (ticket: string) => Promise<PetStoreWechatLoginStatusResult>;
+    logout: () => Promise<PetStoreAuthActionResult>;
+    catalog: () => Promise<PetStoreCatalogSnapshot>;
+    entitlements: () => Promise<PetStoreEntitlementsSnapshot>;
+    createOrder: (itemId: string) => Promise<PetStoreOrderActionResult>;
+    order: (orderId: string) => Promise<PetStoreOrderQueryResult>;
+    orders: () => Promise<PetStoreOrdersSnapshot>;
+    removeRecentOrders: (orderIds: string[]) => Promise<import("../settings/types").PetStoreRecentOrderRemovalResult>;
+    paymentPresentation: (orderId: string) => Promise<PetStorePaymentPresentationResult>;
+    downloadAndInstall: (orderId: string) => Promise<PetStorePurchaseInstallResult>;
+    redeem: (code: string) => Promise<PetStoreActionResult>;
+    installBundle: (code: string) => Promise<PetStoreInstallActionResult>;
+    startRewardedTrial: (itemId: string) => Promise<PetStoreActionResult>;
+  };
+  balanceQuota: {
+    status: () => Promise<BalanceQuotaSnapshot>;
+    refresh: () => Promise<BalanceQuotaSnapshot>;
+    subscribe: (listener: (snapshot: BalanceQuotaSnapshot) => void) => () => void;
+    providerStatus: () => Promise<BalanceQuotaProviderSnapshot[]>;
+    refreshProviders: () => Promise<BalanceQuotaProviderSnapshot[]>;
+    subscribeProviders: (listener: (snapshots: BalanceQuotaProviderSnapshot[]) => void) => () => void;
+  };
+  character3d: {
+    select: () => Promise<Character3DActionResult>;
+    resolve: (assetId: string) => Promise<Character3DResolveResult>;
+    status: () => Promise<Character3DStatusSnapshot>;
+    reload: () => Promise<Character3DStatusSnapshot>;
+    preview: (settings: Character3DSettings) => void;
+    reportRuntimeStatus: (report: Character3DRuntimeStatusReport) => void;
+    subscribeStatus: (listener: (status: Character3DStatusSnapshot) => void) => () => void;
+    onReload: (listener: () => void) => () => void;
+    onPreview: (listener: (settings: Character3DSettings) => void) => () => void;
   };
   channels: {
     list: () => Promise<ChannelStatus[]>;

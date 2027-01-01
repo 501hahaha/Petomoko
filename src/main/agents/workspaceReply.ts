@@ -22,5 +22,10 @@ export function prefixWorkspaceReply(
 ): string {
   const normalized = text.trim();
   if (!normalized) return normalized;
+  // Ordinary desktop-pet chat has no project workspace. Do not turn the
+  // configured Agent name into a misleading workspace label.
+  if (!lastPathSegment(agentConfig?.workingDirectory ?? "") && !lastPathSegment(fallbackWorkspace)) {
+    return normalized;
+  }
   return `【工作区：${workspaceNameForAgent(agentConfig, fallbackWorkspace)}】\n${normalized}`.slice(0, 1800);
 }

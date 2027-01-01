@@ -245,12 +245,11 @@ export class DingTalkChannelAdapter implements BotChannelAdapter {
         platform: this.platform,
         accountId: this.config.clientId,
         conversationId: `conversation:${conversationId}`,
-        senderId: message.senderStaffId,
-        senderName: message.senderNick,
-        conversationType: message.conversationType === "1" ? "direct" : "group",
+         senderId: message.senderStaffId,
+         senderName: message.senderNick,
+         conversationType: message.conversationType === "1" ? "direct" : "group",
         text,
         timestamp: Number.isFinite(message.createAt) && message.createAt > 0 ? message.createAt : Date.now(),
-        raw: { conversationType: message.conversationType, msgtype: message.msgtype },
       },
     });
   }
@@ -306,7 +305,7 @@ export class DingTalkChannelAdapter implements BotChannelAdapter {
   }
 
   private statusDetail(): string {
-    if (this.state === "connected") return `已连接 · Client ID ${this.config.clientId}`;
+    if (this.state === "connected") return "已连接";
     if (this.state === "connecting") return "正在连接钉钉 Stream";
     if (this.state === "reconnecting") return "连接中断，正在自动重连";
     if (this.state === "failed") return this.lastError ? `连接失败：${this.lastError}` : "连接失败";

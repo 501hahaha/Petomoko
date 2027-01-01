@@ -1,4 +1,8 @@
-// Hermes is rendered as inline SVG so it can inherit the active skin.
+let openClawIconSequence = 0;
+// Official Hermes Agent site icon; rendered as an image so the detailed mark does not depend on an installed font.
+// Source: https://hermes-agent.nousresearch.com/icon.png
+const hermesIconUrl = new URL("../../assets/agent-icons/hermes.png", import.meta.url).href;
+
 function escapeIconFallback(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
@@ -35,28 +39,48 @@ export function renderAgentBrandIcon(iconKey: string, fallback = "A"): string {
 }
 
   if (icon === "hermes") {
-  return ccsSvg(
-    "hermes",
-    "0 0 24 24",
-    '<title>Hermes Agent</title><path d="M7 3.5h10a2 2 0 012 2v7.8a2 2 0 01-2 2H7a2 2 0 01-2-2V5.5a2 2 0 012-2z" fill="currentColor"></path><path d="M9 17.3v2.2M15 17.3v2.2M4 19.5h16M12 3.5V1.8M9 8.2h.01M15 8.2h.01M9 11.5c1.7 1.1 4.3 1.1 6 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path>',
-  );
-}
+    return `<img class="agent-brand-icon agent-brand-icon--image agent-brand-icon--hermes" src="${hermesIconUrl}" alt="" aria-hidden="true" />`;
+  }
 
   if (icon === "opencode") {
-  return ccsSvg(
-    "opencode",
-    "0 0 240 300",
-    '<title>OpenCode</title><path d="M180 240H60V120H180V240Z" fill="currentColor" fill-opacity=".32"></path><path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" fill="currentColor"></path>',
-  );
-}
+    // Match the official favicon geometry and monochrome palette.
+    // Source: https://opencode.ai/favicon.svg
+    return ccsSvg(
+      "opencode",
+      "0 0 512 512",
+      '<title>OpenCode</title><rect width="512" height="512" fill="#131010"></rect><path d="M320 224V352H192V224H320Z" fill="#5A5858"></path><path fill-rule="evenodd" clip-rule="evenodd" d="M384 416H128V96H384V416ZM320 160H192V352H320V160Z" fill="#FFFFFF"></path>',
+    );
+  }
 
   if (icon === "openclaw") {
-  return ccsSvg(
-    "openclaw",
-    "0 0 120 120",
-    '<title>OpenClaw</title><path d="M60 10C30 10 15 35 15 55c0 20 15 40 30 45v10h10v-10s5 2 10 0v10h10V100c15-5 30-25 30-45 0-20-15-45-45-45zM20 45C5 40 0 50 5 60s15 5 20-5c3-7 0-10-5-10zm80 0c15-5 20 5 15 15s-15 5-20-5c-3-7 0-10 5-10z" fill="currentColor"></path><path d="M45 35h.01M75 35h.01M45 60c8 5 22 5 30 0" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"></path>',
-  );
+    // Static paths from OpenClaw's ui/public/favicon.svg; animations omitted for this compact mark.
+    const gradientId = `openclaw-gradient-${++openClawIconSequence}`;
+    return ccsSvg(
+      "openclaw",
+      "0 0 120 120",
+      `<title>OpenClaw</title><defs><linearGradient id="${gradientId}" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ff4d4d"/><stop offset="100%" stop-color="#991b1b"/></linearGradient></defs><path d="M60 10 C30 10 15 35 15 55 C15 75 30 95 45 100 L45 110 L55 110 L55 100 C55 100 60 102 65 100 L65 110 L75 110 L75 100 C90 95 105 75 105 55 C105 35 90 10 60 10Z" fill="url(#${gradientId})"/><path d="M20 45 C5 40 0 50 5 60 C10 70 20 65 25 55 C28 48 25 45 20 45Z" fill="url(#${gradientId})"/><path d="M100 45 C115 40 120 50 115 60 C110 70 100 65 95 55 C92 48 95 45 100 45Z" fill="url(#${gradientId})"/><path d="M45 15 Q35 5 30 8M75 15 Q85 5 90 8" stroke="#ff4d4d" stroke-width="3" stroke-linecap="round"/><circle cx="45" cy="35" r="6" fill="#050810"/><circle cx="75" cy="35" r="6" fill="#050810"/><circle cx="46" cy="34" r="2.5" fill="#00e5cc"/><circle cx="76" cy="34" r="2.5" fill="#00e5cc"/>`,
+    );
 }
+
+  if (icon === "dsh") {
+    // Profile layers: DeepSeek Harness boots one ordered stack of profile
+    // patches, so the mark shows a stack rather than a vendor letter.
+    return ccsSvg(
+      "dsh",
+      "0 0 24 24",
+      '<title>DeepSeek Harness</title><path d="M12 2.6 21.4 7.8 12 13 2.6 7.8 12 2.6Z" fill="currentColor"></path><path d="M2.6 12.2 12 17.4l9.4-5.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"></path><path d="M2.6 16.3 12 21.3l9.4-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" opacity="0.42"></path>',
+    );
+  }
+
+  if (icon === "workbuddy") {
+    // `workbuddy` is a compatibility sourceApp key for the CodeBuddy CLI.
+    // Use a neutral terminal mark instead of implying the WorkBuddy desktop app.
+    return ccsSvg(
+      "workbuddy",
+      "0 0 24 24",
+      '<title>CodeBuddy CLI</title><rect x="2.5" y="3.5" width="19" height="17" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"></rect><path d="m7 9 2.5 2.5L7 14m5 0h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>',
+    );
+  }
 
   return `<span class="agent-brand-icon__fallback">${escapeIconFallback(fallback.trim().slice(0, 1).toUpperCase() || "A")}</span>`;
 }

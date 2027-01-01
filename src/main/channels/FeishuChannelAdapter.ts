@@ -334,7 +334,7 @@ export class FeishuChannelAdapter implements BotChannelAdapter {
   }
 
   private statusDetail(): string {
-    if (this.state === "connected") return `已连接 · AppID ${this.config.appId}`;
+    if (this.state === "connected") return "已连接";
     if (this.state === "connecting") return "正在连接飞书长连接…";
     if (this.state === "reconnecting") return "连接中断，正在自动重连…";
     if (this.state === "failed") return this.lastError ? `连接失败：${this.lastError}` : "连接失败";

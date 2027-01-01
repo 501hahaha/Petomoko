@@ -2,6 +2,14 @@ import type { PetState } from "../../pet/PetStateMachine";
 
 export type BotPlatform = "wechat" | "qq" | "feishu" | "dingtalk";
 
+/** Renderer-safe attribution captured from a Bot message and its bound controller Agent. */
+export interface BotTaskOrigin {
+  platform: BotPlatform;
+  accountLabel?: string;
+  controllerAgentId: string;
+  controllerAgentName: string;
+}
+
 export type ChannelConnectionState =
   | "disconnected"
   | "connecting"
@@ -33,11 +41,12 @@ export interface NormalizedInboundMessage {
   senderName?: string;
   conversationType: "direct" | "group";
   text: string;
+  /** Bounded, sanitized QQ quoted-message text; never the raw platform quote. */
+  quotedText?: string;
   timestamp: number;
   action?: PetState;
   /** Platform-specific conversation context used by WeChat's sendmessage API. */
   contextToken?: string;
-  raw?: unknown;
 }
 
 export interface OutboundMessage {
@@ -47,6 +56,10 @@ export interface OutboundMessage {
   replyToMessageId?: string;
   /** Platform-specific conversation context used by WeChat's sendmessage API. */
   contextToken?: string;
+  /** Internal WeChat account binding; ignored by other channel adapters. */
+  expectedAccountId?: string;
+  /** Keep background notices out of the normal conversational reply event. */
+  eventType?: "reply" | "ack" | "status" | "task-notification";
 }
 
 export interface OutboundMediaMessage {
@@ -63,11 +76,17 @@ export interface OutboundMediaMessage {
   contextToken?: string;
 }
 
+export type ChannelSendErrorCategory = "connection" | "target" | "delivery" | "agent";
+
 export interface ChannelSendResult {
   ok: boolean;
   detail: string;
   /** False means retrying will not change the outcome (for example, unsupported media). */
   retryable?: boolean;
+  /** Stable failure category for diagnostics; absence means a successful send. */
+  errorCategory?: ChannelSendErrorCategory;
+  /** Number of adapter attempts made by BotChannelManager. */
+  attempts?: number;
 }
 
 export interface ChannelActionResult {
@@ -98,9 +117,23 @@ export type BotChannelEvent =
       messageId?: string;
       status: ChannelAgentStatus;
       detail: string;
+      /** Present only for a task started from an inbound Bot message. */
+      botOrigin?: BotTaskOrigin;
     }
   | {
       type: "reply";
+      channelId: string;
+      platform: BotPlatform;
+      conversationId: string;
+      messageId?: string;
+      text: string;
+      delivered: boolean;
+      /** Immediate acknowledgement is not a normal Agent reply. */
+      eventType?: "reply" | "ack" | "status";
+    }
+  | {
+      /** A background Agent task notice, not a conversational reply. */
+      type: "task-notification";
       channelId: string;
       platform: BotPlatform;
       conversationId: string;
@@ -127,6 +160,9 @@ export interface BotChannelAdapter {
   reconnect(): Promise<ChannelActionResult>;
   getStatus(): ChannelStatus;
   send(message: OutboundMessage): Promise<boolean>;
+  /** Optional structured send contract. Boolean send remains the compatibility path. */
+  sendDetailed?(message: OutboundMessage): Promise<ChannelSendResult>;
   sendMedia(message: OutboundMediaMessage): Promise<ChannelSendResult>;
+  shouldRetrySend?(): boolean;
   subscribe(listener: ChannelEventListener): () => void;
 }

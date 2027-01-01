@@ -10,6 +10,25 @@ export const PET_STATES = [
 
 export type PetState = (typeof PET_STATES)[number];
 
+/**
+ * Canonical on-disk file name for each built-in state inside an imported style folder.
+ *
+ * Lives here, next to `PET_STATES`, because it is a shared contract rather than a main-process
+ * detail: the folder importer writes these names, the asset protocol reads them back, and the
+ * seller-side bundle CLI stamps them into a style bundle's manifest. A second copy in the CLI
+ * would let the two drift silently - the app would install a style whose files it then cannot
+ * find.
+ */
+export const PET_STYLE_ACTION_FILES: Record<PetState, string> = {
+  idle: "IDLE.webm",
+  walk: "WALK.webm",
+  happy: "HAPPY.webm",
+  shy: "SHY.webm",
+  sleep: "SLEEP.webm",
+  eat: "EAT.webm",
+  angry: "ANGRY.webm",
+};
+
 export interface PetStateChange {
   from: string;
   to: string;
