@@ -5653,7 +5653,7 @@ function renderUpdateDownloadActions(result: UpdateCheckResult | null): string {
 
 async function openGithubProject(): Promise<void> {
   try {
-    const result = await api.updates.openRelease("https://github.com/501hahaha/PenguinDesktopPet");
+    const result = await api.updates.openRelease("https://github.com/501hahaha/Petomoko");
     if (!result.ok) {
       await showNotice("GitHub 项目页打开失败", result.detail);
     }
@@ -8500,7 +8500,7 @@ contentControl.addEventListener("click", (event) => {
   }
   if (target.closest("#open-update-notes")) {
     const url = updateFeedbackState === "error" || !updateResult?.releasePageUrl
-      ? "https://github.com/501hahaha/PenguinDesktopPet/releases"
+      ? "https://github.com/501hahaha/Petomoko/releases"
       : updateResult.releasePageUrl;
     void api.updates.openRelease(url);
     return;
@@ -8519,8 +8519,8 @@ contentControl.addEventListener("click", (event) => {
   }
   if (target.closest("#open-update-release")) {
     const url = updateFeedbackState === "error"
-      ? "https://github.com/501hahaha/PenguinDesktopPet/releases"
-      : updateResult?.releasePageUrl ?? "https://github.com/501hahaha/PenguinDesktopPet/releases";
+      ? "https://github.com/501hahaha/Petomoko/releases"
+      : updateResult?.releasePageUrl ?? "https://github.com/501hahaha/Petomoko/releases";
     void api.updates.openRelease(url);
     return;
   }

@@ -6152,7 +6152,7 @@ app.whenReady().then(async () => {
     if (typeof rawUrl !== "string") return { ok: false, detail: "GitHub 地址无效。" };
     try {
       const url = new URL(rawUrl);
-      const projectPath = "/501hahaha/PenguinDesktopPet";
+      const projectPath = "/501hahaha/Petomoko";
       const releasesPath = `${projectPath}/releases`;
       const isAllowedPath = url.pathname === projectPath
         || url.pathname === releasesPath

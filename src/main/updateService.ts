@@ -88,9 +88,9 @@ function manifestResult(currentVersion: string, manifest: UnknownRecord): Update
   };
 }
 
-export const GITHUB_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/501hahaha/PenguinDesktopPet/main/update-manifest.json";
-const GITHUB_RELEASES_URL = "https://github.com/501hahaha/PenguinDesktopPet/releases";
-const GITHUB_LATEST_RELEASE_API_URL = "https://api.github.com/repos/501hahaha/PenguinDesktopPet/releases/latest";
+export const GITHUB_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/501hahaha/Petomoko/main/update-manifest.json";
+const GITHUB_RELEASES_URL = "https://github.com/501hahaha/Petomoko/releases";
+const GITHUB_LATEST_RELEASE_API_URL = "https://api.github.com/repos/501hahaha/Petomoko/releases/latest";
 const verifiedManifestAssets = new Map<string, VerifiedUpdateAsset>();
 
 function manifestUrls(): string[] {
@@ -142,7 +142,7 @@ async function checkGithubRelease(currentVersion: string): Promise<UpdateCheckRe
     signal: AbortSignal.timeout(UPDATE_REQUEST_TIMEOUT_MS),
     redirect: "error",
     cache: "no-store",
-    headers: { accept: "application/vnd.github+json", "user-agent": "PenguinDesktopPet" },
+    headers: { accept: "application/vnd.github+json", "user-agent": "Petomoko" },
   });
   if (!response.ok) throw new Error("release-api-unavailable");
   const release: unknown = JSON.parse((await readBounded(response, MAX_MANIFEST_BYTES)).toString("utf8"));

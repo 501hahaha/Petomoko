@@ -132,14 +132,14 @@
       {
         "provider": "github",
         "owner": "501hahaha",
-        "repo": "PenguinDesktopPet",
+        "repo": "Petomoko",
         "releaseType": "release"
       }
     ]
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/501hahaha/PenguinDesktopPet.git"
+    "url": "https://github.com/501hahaha/Petomoko.git"
   },
-  "homepage": "https://github.com/501hahaha/PenguinDesktopPet"
+  "homepage": "https://github.com/501hahaha/Petomoko"
 }

@@ -27,8 +27,8 @@ This repository contains the Electron client. It does not bundle a prelaunch cat
 在 PowerShell 中执行以下命令。
 
 ~~~powershell
-git clone https://github.com/501hahaha/PenguinDesktopPet.git
-cd PenguinDesktopPet
+git clone https://github.com/501hahaha/Petomoko.git
+cd Petomoko
 npm ci
 npm run dev
 ~~~

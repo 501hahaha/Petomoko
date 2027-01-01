@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checkForUpdate, downloadVerifiedUpdate, GITHUB_UPDATE_MANIFEST_URL } from "../updateService";
 
-const releaseApi = "https://api.github.com/repos/501hahaha/PenguinDesktopPet/releases/latest";
+const releaseApi = "https://api.github.com/repos/501hahaha/Petomoko/releases/latest";
 
 test("checks public releases when the signed feed is unavailable", async (t) => {
   let releaseResponse: () => Response;
@@ -28,7 +28,7 @@ test("checks public releases when the signed feed is unavailable", async (t) => 
     assert.equal(result.versionSource, "github-release");
     assert.equal(result.latestVersion, tag.slice(1));
     assert.match(result.detail, relation);
-    assert.equal(result.releasePageUrl, `https://github.com/501hahaha/PenguinDesktopPet/releases/tag/${tag}`);
+    assert.equal(result.releasePageUrl, `https://github.com/501hahaha/Petomoko/releases/tag/${tag}`);
     assert.deepEqual(result.assets, []);
     assert.equal((await downloadVerifiedUpdate("nsis", "", () => undefined, new AbortController().signal)).ok, false);
   }
