@@ -2,6 +2,12 @@
 
 Petomoko is an Electron + TypeScript desktop companion with optional local Agent and messaging-channel integrations.
 
+## Windows x64
+
+[Petomoko 1.0.10 安装版](https://github.com/501hahaha/Petomoko/releases/download/v1.0.10/Petomoko-1.0.10-win-x64-setup.exe) · [便携版](https://github.com/501hahaha/Petomoko/releases/download/v1.0.10/Petomoko-1.0.10-win-x64-portable.exe) · [SHA-256 校验文件](https://github.com/501hahaha/Petomoko/releases/download/v1.0.10/SHA256SUMS.txt)
+
+1.0.10 已移除旧版内置的代理认证信息。请停止使用旧版。如果你的代理服务接受过该认证值，请在服务端撤销并更换。当前 Windows 安装包和便携包未做代码签名，请在运行前核对文件哈希。详见[更新说明](https://github.com/501hahaha/Petomoko/releases/tag/v1.0.10)。
+
 ## Current capabilities
 
 - Transparent, frameless, always-on-top desktop pet with sprite/video animation states.
@@ -91,7 +97,7 @@ Artifacts are written to `release/`, which is intentionally ignored by Git. The 
 
 ## Open-source status
 
-The [MIT License](LICENSE) covers the source code. Use the source checkout until a new installer is published.
+The [MIT License](LICENSE) covers the source code. See [GitHub Releases](https://github.com/501hahaha/Petomoko/releases) for Windows builds, verification instructions and security notes.
 
 ## Artwork and media
 

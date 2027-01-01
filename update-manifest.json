@@ -1,10 +1,12 @@
 {
   "product": "penguin-desktop-pet",
-  "latestVersion": "1.0.9",
-  "publishedAt": "2026-08-25T15:08:52.725Z",
+  "latestVersion": "1.0.10",
+  "publishedAt": "2027-01-01T09:22:44Z",
   "releaseNotes": [
-    "旧版 Windows 安装包和便携包已撤下。请从 GitHub 仓库重新克隆并按 README 从源码启动。"
+    "安全更新：移除旧版内置的代理认证信息，请停止使用旧版并更换曾配置的旧凭据。",
+    "桌面商城默认使用 HTTPS 安全扫码接口，当前小程序为体验版。",
+    "请前往 GitHub 发布页手动下载 Windows x64 安装版或便携版，并核对 SHA-256。"
   ],
-  "releasePageUrl": "https://github.com/501hahaha/Petomoko#readme",
+  "releasePageUrl": "https://github.com/501hahaha/Petomoko/releases/tag/v1.0.10",
   "assets": []
 }
