@@ -104,7 +104,6 @@ export interface VerifiedPetStoreDownload {
 export interface PetStoreClientOptions {
   baseUrl?: string;
   isPackaged: boolean;
-  allowLegacyPilotLogin?: boolean;
   sessionStore: PetStoreHttpSessionStore;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -277,8 +276,7 @@ async function readBoundedResponse(response: Response, limit: number): Promise<B
 
 export class PetStoreClient {
   private readonly baseUrl: URL | null;
-  private readonly legacyPilotLogin: boolean;
-  private wechatLoginAttempt: { id: string; pollTicket: string; expiresAt: number; legacy: boolean } | null = null;
+  private wechatLoginAttempt: { id: string; pollTicket: string; expiresAt: number } | null = null;
   private readonly pendingOrderRequests = new Map<string, Promise<PetStoreOrderCreateResponse>>();
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -288,7 +286,6 @@ export class PetStoreClient {
 
   constructor(private readonly options: PetStoreClientOptions) {
     this.baseUrl = resolvePetStoreBaseUrl(options.baseUrl, options.isPackaged);
-    this.legacyPilotLogin = !options.isPackaged && options.allowLegacyPilotLogin === true;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
     this.createId = options.createId ?? randomUUID;
@@ -362,19 +359,10 @@ export class PetStoreClient {
   async wechatLoginStart(): Promise<{ ticket: string; qrDataUrl: string; expiresAt: string }> {
     this.assertConfigured();
     if (!this.sessionStoreAvailable) throw new PetStoreClientError("encryption-unavailable");
-    const attempt = { id: randomUUID(), pollTicket: "", expiresAt: 0, legacy: false };
+    const attempt = { id: randomUUID(), pollTicket: "", expiresAt: 0 };
     this.wechatLoginAttempt = attempt;
-    let response: unknown;
-    try {
-      response = await this.requestJson("/v1/desktop/wechat-login/secure/start", {
-        method: "POST", body: {}, detectMissingRoute: this.legacyPilotLogin,
-      });
-    } catch (error) {
-      if (!this.legacyPilotLogin || this.wechatLoginAttempt !== attempt
-        || !(error instanceof PetStoreClientError) || error.code !== "route-not-found") throw error;
-      response = await this.requestJson("/v1/desktop/wechat-login/start", { method: "POST", body: {} });
-      attempt.legacy = true;
-    }
+    // All profiles require separate phone and desktop credentials. Never fall back to URL polling.
+    const response = await this.requestJson("/v1/desktop/wechat-login/secure/start", { method: "POST", body: {} });
     if (this.wechatLoginAttempt !== attempt) throw new PetStoreClientError("session-expired");
     if (!isRecord(response)
       || typeof response.ticket !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(response.ticket)
@@ -390,9 +378,9 @@ export class PetStoreClient {
     if (!this.sessionStoreAvailable) throw new PetStoreClientError("encryption-unavailable");
     const attempt = this.wechatLoginAttempt;
     if (!attempt || attempt.id !== ticket || attempt.expiresAt <= this.now()) throw new PetStoreClientError("session-expired");
-    const response = attempt.legacy
-      ? await this.requestJson(`/v1/desktop/wechat-login/status?ticket=${encodeURIComponent(attempt.pollTicket)}`)
-      : await this.requestJson("/v1/desktop/wechat-login/secure/status", { method: "POST", body: { ticket: attempt.pollTicket } });
+    const response = await this.requestJson("/v1/desktop/wechat-login/secure/status", {
+      method: "POST", body: { ticket: attempt.pollTicket },
+    });
     if (this.wechatLoginAttempt !== attempt) throw new PetStoreClientError("session-expired");
     if (!isRecord(response)) throw new PetStoreClientError("server-error");
     if (response.status === "pending") return { status: "pending" };

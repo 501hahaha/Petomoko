@@ -16,7 +16,7 @@ npm run release:checksums
 
 The Windows x64 build produces an NSIS installer and a portable executable in `release/`. The exact artifacts must be inspected before distribution. The initial preview is unsigned; signing and automatic updates are future work and must not be implied by an unsigned preview package.
 
-An online desktop store release sets `PENGUIN_PET_STORE_PUBLIC_ORIGIN` in the build process to the approved desktop buyer HTTPS origin. Leaving it empty keeps the online store unavailable. The installed client ignores development and pilot origins. Validate the public gateway and the secure desktop sign-in endpoints against the exact release environment before shipping.
+The desktop store defaults to `https://api.qiebanpet.ltd`. An approved HTTPS origin can be supplied with `PENGUIN_PET_STORE_PUBLIC_ORIGIN` at build time. An explicitly empty value disables the store. Packaged clients ignore development and pilot endpoints. Test the QR flow using the intended Mini Program version and account permissions before distributing a build. A working QR request alone does not establish that a public Mini Program is available.
 
 The credential check reports the file, line and finding type. Use it on the unpacked build and on the `app.asar` extracted from each final executable, or verify that the installer and portable contain the same inspected payload. Separately scan the Git history reachable from the branch and tags selected for publication. Keep signing keys and provider credentials outside the worktree and the release directory.
 

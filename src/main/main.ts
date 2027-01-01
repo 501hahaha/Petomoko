@@ -1230,7 +1230,6 @@ function getPetStoreClient(): PetStoreClient {
   petStoreClientInstance = new PetStoreClient({
     baseUrl: endpoint.baseUrl,
     isPackaged: isPackagedApp,
-    allowLegacyPilotLogin: endpoint.privatePilot,
     sessionStore: new PetStoreSessionStore(join(app.getPath("userData"),
       endpoint.privatePilot ? PET_STORE_PILOT_SESSION_FILE : PET_STORE_SESSION_FILE), safeStorage, origin),
   });

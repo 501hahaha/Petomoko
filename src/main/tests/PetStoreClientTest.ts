@@ -57,6 +57,21 @@ async function main(): Promise<void> {
   assert.equal(resolvePetStoreBaseUrl("https://user:pass@store.example.test", true), null);
   assert.equal(resolvePetStoreBaseUrl("https://store.example.test/path", true), null);
   assert.equal(resolvePetStoreBaseUrl("https://store.example.test/?token=x", true), null);
+  for (const address of ["https://127.1", "https://[::1]", "https://[::ffff:127.0.0.1]", "https://localhost.",
+    "https://0.0.0.0", "https://[::]", "https://store.example.test/?", "https://store.example.test/#",
+    "https://store.example.test/a/..", "https://@store.example.test", "http://api.qiebanpet.ltd"]) {
+    assert.equal(resolvePetStoreBaseUrl(address, true), null);
+  }
+  assert.equal(resolvePetStoreBaseUrl("http://example.localhost", false), null);
+  const official = { baseUrl: "https://api.qiebanpet.ltd", privatePilot: false };
+  assert.equal(resolvePetStoreBaseUrl(official.baseUrl, true)?.origin, official.baseUrl);
+  for (const isPackaged of [true, false]) {
+    assert.deepEqual(selectPetStoreEndpoint({ isPackaged }), official);
+    const disabled = selectPetStoreEndpoint({ isPackaged, publicOrigin: "", developmentOrigin: "" });
+    assert.equal(resolvePetStoreBaseUrl(disabled.baseUrl, isPackaged), null);
+    const invalid = selectPetStoreEndpoint({ isPackaged, publicOrigin: "bad", developmentOrigin: "bad" });
+    assert.equal(resolvePetStoreBaseUrl(invalid.baseUrl, isPackaged), null);
+  }
   const endpoints = {
     publicOrigin: "https://store.example.test",
     developmentOrigin: "http://127.0.0.1:49381",
@@ -65,7 +80,7 @@ async function main(): Promise<void> {
   };
   assert.deepEqual(selectPetStoreEndpoint({ ...endpoints, isPackaged: true }), { baseUrl: endpoints.publicOrigin, privatePilot: false });
   assert.deepEqual(selectPetStoreEndpoint({ ...endpoints, isPackaged: false }), { baseUrl: endpoints.pilotOrigin, privatePilot: true });
-  assert.deepEqual(selectPetStoreEndpoint({ ...endpoints, isPackaged: true, publicOrigin: undefined }), { baseUrl: undefined, privatePilot: false });
+  assert.deepEqual(selectPetStoreEndpoint({ ...endpoints, isPackaged: true, publicOrigin: undefined }), official);
   assert.deepEqual(selectPetStoreEndpoint({ ...endpoints, isPackaged: false, pilotOrigin: undefined }), { baseUrl: undefined, privatePilot: true });
   assert.equal(isPetStoreLicenseKeyAllowedForItem("guga-v1-20261012", ITEM_ID), false);
   assert.equal(isPetStoreLicenseKeyAllowedForItem("guga-v1-20261012", "another-sku"), false);
@@ -308,13 +323,40 @@ async function main(): Promise<void> {
       if (path === "/v1/desktop/wechat-login/secure/start") return Response.json({ code: "route-not-found" }, { status: 404 });
       return Response.json({ ticket: pollTicket, code: "data:image/png;base64," + qrImage.toString("base64"), expiresAt: new Date(Date.now() + 60_000).toISOString() });
     };
-    const legacyOptions = { baseUrl: "https://store.example.test", sessionStore, allowLegacyPilotLogin: true, fetchImpl: legacyFixture };
-    await expectCode(new PetStoreClient({ ...legacyOptions, isPackaged: true }).wechatLoginStart(), "server-error");
-    assert.deepEqual(visitedPaths, ["/v1/desktop/wechat-login/secure/start"]);
-    visitedPaths.length = 0;
-    const privateAttempt = await new PetStoreClient({ ...legacyOptions, isPackaged: false }).wechatLoginStart();
-    assert.notEqual(privateAttempt.ticket, pollTicket);
-    assert.deepEqual(visitedPaths, ["/v1/desktop/wechat-login/secure/start", "/v1/desktop/wechat-login/start"]);
+    for (const isPackaged of [true, false]) {
+      visitedPaths.length = 0;
+      const strict = new PetStoreClient({ ...official, sessionStore, isPackaged, fetchImpl: legacyFixture });
+      await expectCode(strict.wechatLoginStart(), "server-error");
+      assert.deepEqual(visitedPaths, ["/v1/desktop/wechat-login/secure/start"], "no legacy login downgrade");
+    }
+    let checkedPoll = false;
+    const strictLogin = new PetStoreClient({
+      ...official, sessionStore, isPackaged: true,
+      fetchImpl: async (url, options) => {
+        const target = new URL(String(url));
+        assert.equal(target.origin, official.baseUrl);
+        assert.equal(target.search, "");
+        assert.equal(options?.redirect, "error");
+        assert.equal(options?.cache, "no-store");
+        assert.equal(options?.method, "POST");
+        assert.equal(new Headers(options.headers).has("Authorization"), false);
+        if (target.pathname.endsWith("/start")) {
+          return Response.json({ ticket: pollTicket, code: "data:image/png;base64," + qrImage.toString("base64"),
+            expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        }
+        assert.equal(target.pathname, "/v1/desktop/wechat-login/secure/status");
+        assert.deepEqual(JSON.parse(String(options.body)), { ticket: pollTicket });
+        checkedPoll = true;
+        const other = Response.json({ status: "pending" });
+        Object.defineProperty(other, "url", { value: "https://other.example.test/" });
+        return other;
+      },
+    });
+    const handle = await strictLogin.wechatLoginStart();
+    assert.equal(JSON.stringify(handle).includes(pollTicket), false);
+    await expectCode(strictLogin.wechatLoginStatus(handle.ticket), "server-error");
+    assert.equal(checkedPoll, true);
+    assert.equal(strictLogin.snapshot().authenticated, false);
     await client.register(ACCOUNT_NAME, PASSWORD);
     rejectCredentials = true;
     await expectCode(client.login(ACCOUNT_NAME, PASSWORD), "credentials-invalid");

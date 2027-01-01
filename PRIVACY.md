@@ -10,6 +10,8 @@ You can disable chat-history persistence in settings. Deleting the application-d
 
 ## Data sent to other services
 
+The online store uses https://api.qiebanpet.ltd by default. Requesting a sign-in code contacts the store. Confirming in the WeChat Mini Program links that WeChat identity to the desktop store session. The desktop stores its own encrypted session bound to the service origin. WeChat Bot credentials are separate. A custom store endpoint must be trusted by the operator.
+
 When you enable a messaging channel or Agent provider, the application sends the data required for that configured integration to the corresponding service. This can include message text, media, account identifiers, prompts, and Agent results. Those services have their own terms, retention, and privacy policies.
 
 Project Hub can send selected source excerpts to your configured Agent for analysis. Optional task notifications can include screenshots and workspace information. Check your channel and display settings before enabling these features.

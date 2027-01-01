@@ -18,7 +18,7 @@ The project is still an active preview. Some channels and Agent integrations req
 
 ## Desktop source
 
-This repository contains the Electron client. It does not bundle a prelaunch catalog, commercial pet packs, the store backend, or the WeChat Mini Program. Without a configured store origin, the online store stays unavailable. Local pet styles and the bundled penguin work independently of the online store.
+This repository contains the Electron client. It does not bundle a prelaunch catalog, commercial pet packs, the store backend, or the WeChat Mini Program. The desktop client uses the Petomoko HTTPS service at `https://api.qiebanpet.ltd` by default. Sign in by scanning the Mini Program code with WeChat and confirming on your phone. Local pet styles and the bundled penguin work independently of the online store.
 
 ## 在 Windows 上从源码启动
 
@@ -41,9 +41,9 @@ npm run dev
 | Project Hub | 从设置添加自己的工程。项目列表初始为空，AI 分析需要单独配置 Agent。 |
 | AI Agent 和 Bot | 按所选方式安装 CLI 或配置 Provider。在机器人中心分别登录或配置各渠道。旧版 Claude 兼容 HTTP 代理使用主进程环境变量 PENGUIN_WECHAT_CLAUDE_AUTH_TOKEN，请自行配置新的凭据。 |
 | B 站查询 | 需要 DeepSeek Harness 的 desktop 配置、dsh-bili-scroll 2.5.3 及其 Python 运行环境。部分内容还需要登录。 |
-| 在线商店 | 需要可用的兼容服务和自己的账号。开发时用 PENGUIN_PET_STORE_API_BASE_URL 指定服务地址，打包时使用 PENGUIN_PET_STORE_PUBLIC_ORIGIN 指定 HTTPS 地址。商店服务端和微信小程序保留在私有仓库。 |
+| 在线商店 | 打开「宠物商店」，用微信扫描小程序码，在手机上点「确认登录」。无需另注册商城账号。当前使用微信小程序体验版，扫码需要体验权限。 |
 
-环境变量请在启动或构建前设置。请勿把真实凭据写进源码、示例文件或提交记录。
+普通使用无需设置商城地址。自建服务可在开发时用 `PENGUIN_PET_STORE_API_BASE_URL` 覆盖地址，打包时用 `PENGUIN_PET_STORE_PUBLIC_ORIGIN` 指定可信的 HTTPS 地址。环境变量请在启动或构建前设置。请勿把真实凭据写进源码、示例文件或提交记录。
 
 ## Development
 
